@@ -105,7 +105,7 @@ def _is_integer_list(kind: pa.DataType) -> bool:
     return (pa.types.is_list(kind) or pa.types.is_large_list(kind)) and pa.types.is_integer(kind.value_type)
 
 
-def _rows_with_nonzero(lists: pa.ListArray | pa.LargeListArray) -> np.ndarray:
+def _scan_rows_with_nonzero(lists: pa.ListArray | pa.LargeListArray) -> np.ndarray:
     """Per row of an integer-list array, whether it holds a non-zero value, a null value counting as zero. Reads only
     the span of child values the rows' offsets cover: a batch is a slice of a much longer column."""
     offsets = lists.offsets.to_numpy()
@@ -114,6 +114,21 @@ def _rows_with_nonzero(lists: pa.ListArray | pa.LargeListArray) -> np.ndarray:
     seen = np.concatenate(([0], np.cumsum(nonzero)))
     offsets = offsets - offsets[0]
     return seen[offsets[1:]] > seen[offsets[:-1]]
+
+
+def _rows_with_nonzero(lists: pa.ListArray | pa.LargeListArray) -> np.ndarray:
+    """:func:`_scan_rows_with_nonzero`, settled by each row's first value where it is non-zero: only a row opening
+    with a zero or null (a rejection row, a left-padded one) is scanned, so a mask of ones costs one read per row."""
+    offsets = lists.offsets.to_numpy()
+    starts, ends = offsets[:-1], offsets[1:]
+    keep = np.zeros(len(starts), dtype=bool)
+    opened = np.flatnonzero(ends > starts)
+    first = lists.values.take(pa.array(starts[opened]))
+    keep[opened] = pc.fill_null(pc.not_equal(first, 0), False).to_numpy(zero_copy_only=False)
+    undecided = np.flatnonzero((ends > starts) & ~keep)
+    if len(undecided):
+        keep[undecided] = _scan_rows_with_nonzero(lists.take(pa.array(undecided)))
+    return keep
 
 
 def valid_example_mask(batch: pa.Table, filter_field: str = "input_ids") -> list[bool]:
