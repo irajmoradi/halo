@@ -15,7 +15,7 @@ from halo.data.pipeline.rejected_rows import (
     is_valid_example,
     valid_example_mask,
 )
-from halo.data.pipeline.text_rows import build_chat_row_processor
+from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_batch_processor
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset, tokenize_vlm_dataset
 from halo.data.turn_markers import resolve_eos_token_ids
@@ -43,6 +43,9 @@ class _WordTokenizer:
         return self.vocab_size
 
     def __call__(self, text, add_special_tokens=True, truncation=False, padding=False, max_length=None, **kwargs):
+        if isinstance(text, list):  # a batch, as an HF tokenizer takes one
+            rows = [self(item, add_special_tokens, truncation, padding, max_length) for item in text]
+            return {key: [row[key] for row in rows] for key in ("input_ids", "attention_mask")}
         ids = [2 + (i % 97) for i, _ in enumerate(text.split())]
         if truncation and max_length is not None:
             ids = ids[:max_length]
@@ -271,7 +274,7 @@ def test_map_and_filter_survives_all_rejected_writer_batch():
 
 
 def test_tokenize_dataset_text_mode_survives_all_rejected_writer_batch():
-    """The same writer-batch shape through the preprocessing text path, where build_text_row_processor rejects empty
+    """The same writer-batch shape through the preprocessing text path, where build_text_batch_processor rejects empty
     documents."""
     dataset = Dataset.from_dict({"text": [""] * _NUM_REJECTED + ["a few real words here"] * _NUM_VALID})
     config = PreprocessingConfig(model_name_or_path="fake/model", mode="text", max_length=16, num_proc=2)
@@ -281,6 +284,32 @@ def test_tokenize_dataset_text_mode_survives_all_rejected_writer_batch():
     assert len(tokenized) == _NUM_VALID
     for row in tokenized.select(range(0, len(tokenized), 100)):
         assert row["input_ids"] and all(row["attention_mask"])
+
+
+@pytest.mark.parametrize(("truncate", "append_eos"), [(False, True), (True, True), (True, False)])
+def test_text_batch_processor_rows_do_not_depend_on_the_batch(truncate, append_eos):
+    """Each document's row is the same whatever batch it is tokenized in: rejection rows stay at their own index, the
+    cap keeps the EOS slot, and an over-length document is cut only when truncating."""
+    texts = ["one two three", "", None, " ".join(["w"] * 20), "solo", "   ", "a b"]
+    process = build_text_batch_processor(_WordTokenizer(), max_length=8, append_eos=append_eos, truncate=truncate)
+
+    whole = process({"text": texts, "id": list(range(len(texts)))})
+    alone = [process({"text": [text]}) for text in texts]
+
+    assert whole == {key: [row[key][0] for row in alone] for key in ("input_ids", "attention_mask")}
+    eos = [_WordTokenizer.eos_token_id] if append_eos else []
+    assert whole["input_ids"][0] == [2, 3, 4, *eos]
+    assert whole["input_ids"][1] == whole["input_ids"][2] == [0]
+    assert whole["attention_mask"][1] == whole["attention_mask"][2] == [0]
+    assert len(whole["input_ids"][3]) == (8 if truncate else 20 + len(eos))
+    assert whole["input_ids"][3][-1] == (eos[0] if append_eos else whole["input_ids"][3][-1])
+    assert whole["attention_mask"][5] == [1] * len(whole["input_ids"][5])  # whitespace is text, as per row
+
+
+def test_text_batch_processor_without_the_text_column_rejects_every_row():
+    """A wrong ``text_field`` yields rejection rows, which tokenize_dataset then refuses loudly."""
+    process = build_text_batch_processor(_WordTokenizer(), max_length=8, text_field="body")
+    assert process({"text": ["a b", "c"]}) == {"input_ids": [[0], [0]], "attention_mask": [[0], [0]]}
 
 
 def test_tokenize_dataset_all_rejected_still_fails_loud():
