@@ -114,9 +114,7 @@ def _drop_rejected_rows(
 ) -> Dataset:
     """Refuses a split that lost every row: a config error, and ``cause`` names the ones that apply to ``stage``."""
     original_len = len(tokenized)
-    tokenized = coordinated_filter_valid_rows(
-        tokenized, desc=f"filtering {split_name}", num_proc=resolve_map_num_proc(config.num_proc)
-    )
+    tokenized = coordinated_filter_valid_rows(tokenized, desc=f"filtering {split_name}")
     filtered_len = len(tokenized)
 
     if original_len > 0 and filtered_len == 0:

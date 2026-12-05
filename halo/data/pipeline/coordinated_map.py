@@ -367,15 +367,15 @@ def coordinated_filter_valid_rows(
     dataset: Dataset | DatasetDict,
     filter_field: str = "input_ids",
     desc: str | None = None,
-    num_proc: int = DATASET_NUM_PROC,
 ) -> Dataset | DatasetDict:
     """COLLECTIVE: :func:`coordinated_filter` dropping the rejection rows (:func:`valid_example_mask`), read as Arrow
-    batches so no row's ids become Python objects; the result keeps the input's format."""
+    batches so no row's ids become Python objects; the result keeps the input's format. In-process: the mask costs
+    milliseconds per hundred thousand rows, far less than starting a worker pool."""
     filtered = coordinated_filter(
         dataset.with_format("arrow"),
         functools.partial(valid_example_mask, filter_field=filter_field),
         desc=desc,
-        num_proc=num_proc,
+        num_proc=1,
         batched=True,
     )
     if isinstance(dataset, Dataset):
@@ -538,9 +538,7 @@ def coordinated_map_and_filter(
         **map_kwargs,
     )
 
-    filtered = coordinated_filter_valid_rows(
-        processed, filter_field, desc=f"filtering rejected {filter_field}", num_proc=num_proc
-    )
+    filtered = coordinated_filter_valid_rows(processed, filter_field, desc=f"filtering rejected {filter_field}")
 
     report_rejected_rows(original_size, dataset_total_size(filtered), f"processing (checked via {filter_field})")
     return filtered
