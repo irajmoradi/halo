@@ -3,6 +3,9 @@
 import logging
 from typing import Any
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict
 
 from halo.data.conversation import TEXT_PART_TYPES
@@ -96,6 +99,35 @@ def is_valid_example(row: dict[str, Any], filter_field: str = "input_ids") -> bo
         return False
     mask = row.get("attention_mask")
     return mask is None or any(mask)
+
+
+def _is_integer_list(kind: pa.DataType) -> bool:
+    return (pa.types.is_list(kind) or pa.types.is_large_list(kind)) and pa.types.is_integer(kind.value_type)
+
+
+def _rows_with_nonzero(lists: pa.ListArray | pa.LargeListArray) -> np.ndarray:
+    """Per row of an integer-list array, whether it holds a non-zero value, a null value counting as zero. Reads only
+    the span of child values the rows' offsets cover: a batch is a slice of a much longer column."""
+    offsets = lists.offsets.to_numpy()
+    values = lists.values.slice(offsets[0], offsets[-1] - offsets[0])
+    nonzero = pc.fill_null(pc.not_equal(values, 0), False).to_numpy(zero_copy_only=False)
+    seen = np.concatenate(([0], np.cumsum(nonzero)))
+    offsets = offsets - offsets[0]
+    return seen[offsets[1:]] > seen[offsets[:-1]]
+
+
+def valid_example_mask(batch: pa.Table, filter_field: str = "input_ids") -> list[bool]:
+    """:func:`is_valid_example` over an Arrow batch. A ``filter_field`` of integer lists is judged in Arrow, so no id
+    becomes a Python object: a non-null, non-empty list, beside an ``attention_mask`` that is absent, null or holds a
+    non-zero value. Any other column type is judged row by row."""
+    ids = batch.column(filter_field).combine_chunks()
+    mask = batch.column("attention_mask").combine_chunks() if "attention_mask" in batch.column_names else None
+    if not _is_integer_list(ids.type) or (mask is not None and not _is_integer_list(mask.type)):
+        return [is_valid_example(row, filter_field) for row in batch.to_pylist()]
+    keep = pc.fill_null(pc.greater(pc.list_value_length(ids), 0), False).to_numpy(zero_copy_only=False)
+    if mask is not None:
+        keep &= mask.is_null().to_numpy(zero_copy_only=False) | _rows_with_nonzero(mask)
+    return keep.tolist()
 
 
 def dataset_total_size(dataset: Dataset | DatasetDict) -> int:

@@ -37,7 +37,7 @@ from halo.data.pipeline.map_column_types import (
     has_json_leaves,
     merge_retyped_columns,
 )
-from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
+from halo.data.pipeline.rejected_rows import dataset_total_size, report_rejected_rows, valid_example_mask
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
 from halo.hardware import available_cpu_count
@@ -354,6 +354,35 @@ def coordinated_filter(
     return _cached_map_or_filter("filter", dataset, filter_fn, desc, num_proc, filter_kwargs)
 
 
+def _restore_format(dataset: Dataset, source_format: dict) -> Dataset:
+    return dataset.with_format(
+        source_format["type"],
+        columns=source_format["columns"],
+        output_all_columns=source_format["output_all_columns"],
+        **source_format["format_kwargs"],
+    )
+
+
+def coordinated_filter_valid_rows(
+    dataset: Dataset | DatasetDict,
+    filter_field: str = "input_ids",
+    desc: str | None = None,
+    num_proc: int = DATASET_NUM_PROC,
+) -> Dataset | DatasetDict:
+    """COLLECTIVE: :func:`coordinated_filter` dropping the rejection rows (:func:`valid_example_mask`), read as Arrow
+    batches so no row's ids become Python objects; the result keeps the input's format."""
+    filtered = coordinated_filter(
+        dataset.with_format("arrow"),
+        functools.partial(valid_example_mask, filter_field=filter_field),
+        desc=desc,
+        num_proc=num_proc,
+        batched=True,
+    )
+    if isinstance(dataset, Dataset):
+        return _restore_format(filtered, dataset.format)
+    return DatasetDict({name: _restore_format(filtered[name], split.format) for name, split in dataset.items()})
+
+
 def _run_or_record(work: Callable[[], Any], label: str) -> tuple[Any, BaseException | None]:
     """``(result, failure)``, any ``BaseException`` recorded: a rank-local raise would strand the peers in the join
     that follows, which raises it on every rank."""
@@ -509,11 +538,8 @@ def coordinated_map_and_filter(
         **map_kwargs,
     )
 
-    filtered = coordinated_filter(
-        processed,
-        functools.partial(is_valid_example, filter_field=filter_field),
-        desc=f"filtering rejected {filter_field}",
-        num_proc=num_proc,
+    filtered = coordinated_filter_valid_rows(
+        processed, filter_field, desc=f"filtering rejected {filter_field}", num_proc=num_proc
     )
 
     report_rejected_rows(original_size, dataset_total_size(filtered), f"processing (checked via {filter_field})")
