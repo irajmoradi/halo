@@ -26,9 +26,9 @@ from datasets import fingerprint as hf_fingerprint
 from datasets.arrow_writer import ArrowWriter
 from datasets.table import InMemoryTable
 from multiprocess.reduction import ForkingPickler
-from trl.data_utils import _pack_bfd, _pack_wrapped
+from trl.data_utils import _pack_wrapped
 
-from halo.data.pipeline.bfd_packing import pack_bfd_batches
+from halo.data.pipeline.bfd_packing import iter_packed_bfd
 from halo.data.pipeline.map_cache_key import (
     map_cache_file_name,
     packed_cache_file_name,
@@ -89,13 +89,10 @@ def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> 
     return packed.append_column("seq_lengths", lengths)
 
 
-_TRL_PACKERS = {
-    "bfd": functools.partial(_pack_bfd, on_seq_length_overflow="truncate"),
-    "bfd_split": functools.partial(_pack_bfd, on_seq_length_overflow="split"),
-    "wrapped": _pack_wrapped_with_document_lengths,
-}
-# The strategies packed in-process over the whole split by :func:`pack_bfd_batches`, by their overflow handling.
-_SPLIT_BFD_OVERFLOW = {"bfd": "truncate", "bfd_split": "split"}
+# The strategies TRL's per-batch packer packs on the map's workers.
+_TRL_PACKERS = {"wrapped": _pack_wrapped_with_document_lengths}
+# The best-fit-decreasing strategies packed in-process by :func:`iter_packed_bfd`, by their overflow handling.
+_IN_PROCESS_BFD_OVERFLOW = {"bfd": "truncate", "bfd_split": "split"}
 
 
 def dataset_num_proc_override() -> int | None:
@@ -695,20 +692,22 @@ def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strate
     return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
 
 
-def _pack_split_bfd(
-    documents: Dataset, seq_length: int, overflow: str, cache_file_name: str, load_from_cache_file: bool, **_
+def _pack_bfd_in_process(
+    documents: Dataset, seq_length: int, overflow: str, cache_file_name: str, load_from_cache_file: bool
 ) -> Dataset:
     """TRL's batched best-fit-decreasing pack of ``documents`` into ``cache_file_name`` (reused when it exists and
-    ``load_from_cache_file``), packed in-process by :func:`pack_bfd_batches`: binning reads only row lengths, so a
+    ``load_from_cache_file``), packed in-process by :func:`iter_packed_bfd`: binning reads only row lengths, so a
     worker pool would cost more to start than the pack. The file is written beside its name and moved in whole."""
     if not (load_from_cache_file and os.path.exists(cache_file_name)):
         positions = None if documents._indices is None else documents._indices.column(0).to_numpy()
-        table = documents.data.table.select(documents.column_names)
-        packed = pack_bfd_batches(table, seq_length, _PACK_BATCH_ROWS, positions, on_seq_length_overflow=overflow)
+        groups = iter_packed_bfd(
+            documents.data.table, seq_length, _PACK_BATCH_ROWS, positions, on_seq_length_overflow=overflow
+        )
         staged = f"{cache_file_name}.tmp-{uuid.uuid4().hex}"
         try:
             with ArrowWriter(path=staged) as writer:
-                writer.write_table(packed)
+                for group in groups:
+                    writer.write_table(group)
                 writer.finalize()
             os.replace(staged, cache_file_name)
         finally:
@@ -725,27 +724,34 @@ def coordinated_pack(
     num_proc: int = DATASET_NUM_PROC,
 ) -> Dataset:
     """COLLECTIVE: TRL's ``pack_dataset`` into a deterministic cache file the other ranks reuse, its rows TRL's
-    single-process pack's. A best-fit-decreasing strategy packs in-process (:func:`_pack_split_bfd`); ``wrapped``
+    single-process pack's. A best-fit-decreasing strategy packs in-process (:func:`_pack_bfd_in_process`); ``wrapped``
     packs whole batches on ``num_proc`` workers. The packed rows carry no ``attention_mask``: the packing collator
     builds its own and drops it."""
-    if strategy not in _TRL_PACKERS:
-        raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
+    strategies = sorted({*_TRL_PACKERS, *_IN_PROCESS_BFD_OVERFLOW})
+    if strategy not in strategies:
+        raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {strategies}.")
     operation_name = f"packing the {split} split"
     documents = dataset.remove_columns("attention_mask") if "attention_mask" in dataset.column_names else dataset
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
 
-    def require_rows() -> None:
+    def reject_empty_split() -> None:
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
 
-    if strategy in _SPLIT_BFD_OVERFLOW:
+    if strategy in _IN_PROCESS_BFD_OVERFLOW:
         num_proc = 1
 
         def pack_rows(**operation_kwargs) -> Dataset:
-            require_rows()
-            return _pack_split_bfd(documents, seq_length, _SPLIT_BFD_OVERFLOW[strategy], **operation_kwargs)
+            reject_empty_split()
+            return _pack_bfd_in_process(
+                documents,
+                seq_length,
+                _IN_PROCESS_BFD_OVERFLOW[strategy],
+                operation_kwargs["cache_file_name"],
+                operation_kwargs["load_from_cache_file"],
+            )
 
     else:
         # Workers split the map's input contiguously at any boundary, so its rows are the batches, not the documents.
@@ -758,7 +764,7 @@ def coordinated_pack(
             pack = _PickledOnceCallable(pack, None, cache_file_name)
 
         def pack_rows(**operation_kwargs) -> Dataset:
-            require_rows()
+            reject_empty_split()
             return batch_starts.with_format("arrow").map(
                 pack,
                 batched=True,

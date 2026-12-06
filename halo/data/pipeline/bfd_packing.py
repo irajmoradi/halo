@@ -3,16 +3,21 @@
 TRL packs each batch's rows apart: it gathers them, finds each one's bin with a segment tree walked in Python and
 gathers them again in bin order. The tree only ever answers "the smallest free space that holds this length", over a
 set of distinct spaces, so here a sorted list and :func:`bisect.bisect_left` answer it, from the row lengths alone,
-and every token is gathered once. The bins, their order, the rows in each and the ``seq_lengths`` are TRL's.
+and each kept token is copied once, from its own chunk into a group of packed rows.
 """
 
 import bisect
 from collections import defaultdict, deque
+from collections.abc import Iterator
 from typing import Literal
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+
+# Packed tokens per yielded table, at whole TRL batches: bounds the memory a pack holds and keeps each table's list
+# offsets far from int32's limit.
+PACK_GROUP_TOKENS = 1 << 26
 
 
 def _best_fit_bins(lengths: np.ndarray, ids: np.ndarray, seq_length: int) -> tuple[list[list[int]], list[int]]:
@@ -44,93 +49,113 @@ def _best_fit_bins(lengths: np.ndarray, ids: np.ndarray, seq_length: int) -> tup
     return rows, totals
 
 
-def _fragments(lengths: np.ndarray, seq_length: int, overflow: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Per kept fragment, in row order: its row, its index among the row's pieces and its length. A truncated row is
-    two pieces, its first ``seq_length`` tokens kept; a split row is its ``seq_length`` pieces, the last the
-    remainder; an empty row keeps none."""
+def _fragments(
+    lengths: np.ndarray, seq_length: int, overflow: Literal["truncate", "split"]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per kept fragment, in row order: its row, its first token within the row and its length. A truncated row keeps
+    its first ``seq_length`` tokens, a split row is cut every ``seq_length`` tokens, an empty row keeps nothing."""
     if overflow == "truncate":
         rows = np.flatnonzero(lengths > 0)
         return rows, np.zeros(len(rows), dtype=np.int64), np.minimum(lengths[rows], seq_length)
-    if overflow == "split":
-        counts = -(-lengths // seq_length)
-        rows = np.repeat(np.arange(len(lengths)), counts)
-        piece = np.arange(len(rows)) - np.repeat(np.cumsum(counts) - counts, counts)
-        return rows, piece, np.minimum(lengths[rows] - piece * seq_length, seq_length)
-    raise ValueError(f"Invalid `on_seq_length_overflow`: {overflow}. Use 'truncate' or 'split'.")
+    counts = -(-lengths // seq_length)
+    rows = np.repeat(np.arange(len(lengths)), counts)
+    starts = (np.arange(len(rows)) - np.repeat(np.cumsum(counts) - counts, counts)) * seq_length
+    return rows, starts, np.minimum(lengths[rows] - starts, seq_length)
 
 
-def _piece_counts(lengths: np.ndarray, seq_length: int, overflow: str) -> np.ndarray:
-    """Pieces per row of the column cut at its kept fragments' edges: one for a row that fits (an empty one too)."""
-    if overflow == "truncate":
-        return np.where(lengths > seq_length, 2, 1)
-    return np.maximum(-(-lengths // seq_length), 1)
-
-
-def _pieces(column: pa.ChunkedArray, lengths: np.ndarray, counts: np.ndarray, seq_length: int) -> pa.ChunkedArray:
-    """``column``, a list per row, as a list per piece: each row cut every ``seq_length`` tokens into ``counts`` pieces,
-    the last the remainder. Shares the column's values, so a gather of pieces copies each kept token once."""
-    chunks, start = [], 0
+def _row_values(column: pa.ChunkedArray) -> tuple[list[pa.Array], np.ndarray, np.ndarray]:
+    """Each non-empty chunk's child values, and per row of ``column`` its chunk there and the position of its first
+    value in that chunk's values."""
+    values, chunk_of_row, first_value = [], [], []
     for chunk in column.chunks:
-        rows = slice(start, start + len(chunk))
-        start += len(chunk)
-        row_counts = counts[rows]
-        offsets = chunk.offsets.to_numpy()
-        piece = np.arange(row_counts.sum()) - np.repeat(np.cumsum(row_counts) - row_counts, row_counts)
-        row_starts = np.repeat(offsets[:-1], row_counts)
-        cuts = row_starts + np.minimum(piece * seq_length, np.repeat(lengths[rows], row_counts))
-        piece_offsets = np.append(cuts, offsets[-1]).astype(offsets.dtype)
-        chunks.append(type(chunk).from_arrays(pa.array(piece_offsets), chunk.values))
-    return pa.chunked_array(chunks, type=column.type)
+        if not len(chunk):
+            continue
+        chunk_of_row.append(np.full(len(chunk), len(values)))
+        first_value.append(chunk.offsets.to_numpy()[:-1].astype(np.int64))
+        values.append(chunk.values)
+    if not values:
+        return values, np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    return values, np.concatenate(chunk_of_row), np.concatenate(first_value)
 
 
-def pack_bfd_batches(
+def _require_packable(columns: list[pa.ChunkedArray]) -> np.ndarray:
+    """The rows' lengths, a null row empty, once every column holds lists of one kind and of the same lengths."""
+    if not columns:
+        raise ValueError("Packing needs at least one column.")
+    if not all(pa.types.is_list(column.type) or pa.types.is_large_list(column.type) for column in columns):
+        raise TypeError("Packing requires all columns to be lists of lists.")
+    if len({pa.types.is_large_list(column.type) for column in columns}) > 1:
+        raise ValueError("All columns must have values of the same length.")
+    lengths = [pc.fill_null(pc.list_value_length(column), 0).to_numpy().astype(np.int64) for column in columns]
+    if any(not np.array_equal(other, lengths[0]) for other in lengths[1:]):
+        raise ValueError("All columns must have values of the same length.")
+    return lengths[0]
+
+
+def iter_packed_bfd(
     table: pa.Table,
     seq_length: int,
     batch_rows: int,
     positions: np.ndarray | None = None,
     on_seq_length_overflow: Literal["truncate", "split"] = "truncate",
-) -> pa.Table:
-    """:func:`pack_bfd` of each ``batch_rows`` run of rows in turn, concatenated, as TRL's batched ``pack_dataset``
-    packs, the rows being ``table``'s at ``positions`` (all of them, in order, without). Bins are found from the row
-    lengths alone and every packed column is gathered once from ``table``'s own chunks."""
-    if not table.num_columns:
-        raise ValueError("Packing needs at least one column.")
+    group_tokens: int = PACK_GROUP_TOKENS,
+) -> Iterator[pa.Table]:
+    """TRL's ``_pack_bfd`` of each ``batch_rows`` run of rows in turn, the rows being ``table``'s at ``positions``
+    (all of them, in order, without): tables whose rows, concatenated, are the batches' packed rows in order, each
+    table whole batches holding about ``group_tokens`` tokens. Raises TypeError for a column of non-lists and
+    ValueError for no column, columns of unequal lengths or an unknown ``on_seq_length_overflow``."""
+    if on_seq_length_overflow not in ("truncate", "split"):
+        raise ValueError(f"Invalid `on_seq_length_overflow`: {on_seq_length_overflow}. Use 'truncate' or 'split'.")
     columns = table.columns
-    for column in columns:
-        if not (pa.types.is_list(column.type) or pa.types.is_large_list(column.type)):
-            raise TypeError("Packing requires all columns to be lists of lists.")
-    table_lengths = pc.fill_null(pc.list_value_length(columns[0]), 0).to_numpy().astype(np.int64)
-    for column in columns[1:]:
-        if not np.array_equal(pc.fill_null(pc.list_value_length(column), 0).to_numpy(), table_lengths):
-            raise ValueError("All columns must have values of the same length.")
+    table_lengths = _require_packable(columns)
     rows = np.arange(len(table)) if positions is None else np.asarray(positions, dtype=np.int64)
-    fragment_rows, fragment_pieces, fragment_lengths = _fragments(
+    fragment_rows, fragment_starts, fragment_lengths = _fragments(
         table_lengths[rows], seq_length, on_seq_length_overflow
     )
+    sources = [_row_values(column) for column in columns]
+    length_type = pa.int64() if pa.types.is_large_list(columns[0].type) else pa.int32()
 
-    order, bin_totals, bin_sizes = [], [], []
+    def packed_group(order: list[int], totals: list[int], sizes: list[int]) -> pa.Table:
+        picked = np.asarray(order, dtype=np.int64)
+        source_rows = rows[fragment_rows[picked]]
+        lengths = fragment_lengths[picked]
+        packed = []
+        for column, (values, chunk_of_row, first_value) in zip(columns, sources, strict=True):
+            pieces = [
+                values[chunk].slice(first, length)
+                for chunk, first, length in zip(
+                    chunk_of_row[source_rows].tolist(),
+                    (first_value[source_rows] + fragment_starts[picked]).tolist(),
+                    lengths.tolist(),
+                    strict=True,
+                )
+            ]
+            offset_type = np.int64 if pa.types.is_large_list(column.type) else np.int32
+            offsets = pa.array(np.cumsum([0, *totals]).astype(offset_type))
+            list_type = pa.LargeListArray if pa.types.is_large_list(column.type) else pa.ListArray
+            packed.append(list_type.from_arrays(offsets, pa.concat_arrays(pieces)))
+        seq_lengths = pa.ListArray.from_arrays(
+            pa.array(np.cumsum([0, *sizes]).astype(np.int32)), pa.array(lengths, type=length_type)
+        )
+        return pa.Table.from_arrays([*packed, seq_lengths], names=[*table.column_names, "seq_lengths"])
+
+    order: list[int] = []
+    totals: list[int] = []
+    sizes: list[int] = []
+    held = 0
     batch_edges = np.searchsorted(fragment_rows, np.arange(0, len(rows) + batch_rows, batch_rows))
     for begin, end in zip(batch_edges[:-1], batch_edges[1:], strict=True):
         if begin == end:
             continue
         # TRL's stable sort, longest first: equal lengths keep their order in the batch.
         by_length = np.argsort(-fragment_lengths[begin:end], kind="stable")
-        bins, totals = _best_fit_bins(fragment_lengths[begin:end][by_length], by_length, seq_length)
+        bins, bin_totals = _best_fit_bins(fragment_lengths[begin:end][by_length], by_length, seq_length)
         order.extend(begin + member for members in bins for member in members)
-        bin_totals.extend(totals)
-        bin_sizes.extend(map(len, bins))
-    order = np.asarray(order, dtype=np.int64)
-
-    counts = _piece_counts(table_lengths, seq_length, on_seq_length_overflow)
-    first_piece = np.cumsum(counts) - counts
-    taken = pa.array(first_piece[rows[fragment_rows[order]]] + fragment_pieces[order])
-    packed = []
-    for column in columns:
-        values = pc.list_flatten(_pieces(column, table_lengths, counts, seq_length).take(taken))
-        offsets = np.cumsum([0, *bin_totals]).astype(np.int64 if pa.types.is_large_list(column.type) else np.int32)
-        packed.append(type(column.chunks[0]).from_arrays(pa.array(offsets), values.combine_chunks()))
-    length_type = pc.list_value_length(columns[0].chunks[0][:0]).type
-    seq_lengths = pa.ListArray.from_arrays(
-        pa.array(np.cumsum([0, *bin_sizes]).astype(np.int32)), pa.array(fragment_lengths[order], type=length_type)
-    )
-    return pa.Table.from_arrays([*packed, seq_lengths], names=[*table.column_names, "seq_lengths"])
+        totals.extend(bin_totals)
+        sizes.extend(map(len, bins))
+        held += sum(bin_totals)
+        if held >= group_tokens:
+            yield packed_group(order, totals, sizes)
+            order, totals, sizes, held = [], [], [], 0
+    if totals:
+        yield packed_group(order, totals, sizes)

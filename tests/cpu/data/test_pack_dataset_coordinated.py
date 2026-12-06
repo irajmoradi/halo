@@ -14,7 +14,7 @@ import pytest
 from datasets import Dataset
 from trl.data_utils import pack_dataset
 
-from halo.data.pipeline.coordinated_map import _TRL_PACKERS, coordinated_pack
+from halo.data.pipeline.coordinated_map import _IN_PROCESS_BFD_OVERFLOW, _TRL_PACKERS, coordinated_pack
 from halo.data.pipeline.map_cache_key import _RENDER_LIBRARY_VERSIONS, rank_stable_dataset_id, stamp_cache_key
 from halo.data.preprocessed.metadata import _PackingStrategy
 
@@ -181,15 +181,17 @@ def test_a_cached_pack_that_stored_the_mask_is_not_served(documents, tmp_path):
     assert _rows(packed) == _rows(reference.remove_columns("attention_mask"))
 
 
-def test_an_empty_split_is_refused_by_name(tmp_path, monkeypatch):
+@pytest.mark.parametrize("strategy", ["wrapped", "bfd"])
+def test_an_empty_split_is_refused_by_name(tmp_path, monkeypatch, strategy):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
     empty = Dataset.from_dict({"input_ids": [[1, 2]], "attention_mask": [[1, 1]]}).select([])
     with pytest.raises(ValueError, match="Cannot pack the eval split: it has no rows"):
-        coordinated_pack(empty, _SEQ_LENGTH, "wrapped", split="eval", num_proc=2)
+        coordinated_pack(empty, _SEQ_LENGTH, strategy, split="eval", num_proc=2)
 
 
 def test_the_pack_runs_exactly_the_strategies_a_bake_accepts():
-    assert sorted(_TRL_PACKERS) == sorted(get_args(_PackingStrategy))
+    assert not set(_TRL_PACKERS) & set(_IN_PROCESS_BFD_OVERFLOW)
+    assert sorted({*_TRL_PACKERS, *_IN_PROCESS_BFD_OVERFLOW}) == sorted(get_args(_PackingStrategy))
 
 
 def test_an_unknown_strategy_is_refused_by_name(documents):

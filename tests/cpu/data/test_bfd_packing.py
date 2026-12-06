@@ -2,10 +2,11 @@
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 from trl.data_utils import _pack_bfd
 
-from halo.data.pipeline.bfd_packing import pack_bfd_batches
+from halo.data.pipeline.bfd_packing import iter_packed_bfd
 
 
 def _documents(
@@ -36,6 +37,15 @@ def _batch_by_batch(table: pa.Table, positions, seq_length: int, batch_rows: int
     )
 
 
+def _packed(table, seq_length, batch_rows, positions=None, overflow="truncate", group_tokens=1 << 26) -> pa.Table:
+    groups = list(
+        iter_packed_bfd(
+            table, seq_length, batch_rows, positions, on_seq_length_overflow=overflow, group_tokens=group_tokens
+        )
+    )
+    return pa.concat_tables(groups).combine_chunks()
+
+
 @pytest.mark.parametrize("overflow", ["truncate", "split"])
 @pytest.mark.parametrize(
     ("seed", "rows", "max_tokens", "seq_length", "batch_rows", "lengths", "large"),
@@ -47,7 +57,7 @@ def _batch_by_batch(table: pa.Table, positions, seq_length: int, batch_rows: int
         (4, 600, 2000, 1024, 128, None, True),
     ],
 )
-def test_pack_bfd_batches_matches_trl_batch_by_batch(
+def test_iter_packed_bfd_matches_trl_batch_by_batch(
     overflow, seed, rows, max_tokens, seq_length, batch_rows, lengths, large
 ):
     documents = _documents(seed, rows, max_tokens, lengths, large)
@@ -55,24 +65,47 @@ def test_pack_bfd_batches_matches_trl_batch_by_batch(
     chunked = pa.concat_tables([documents.slice(start, 333) for start in range(0, rows, 333)])
     positions = np.random.default_rng(seed).permutation(rows)[: rows - 17]
     expected = _batch_by_batch(documents, positions, seq_length, batch_rows, overflow)
-    packed = pack_bfd_batches(chunked, seq_length, batch_rows, positions, on_seq_length_overflow=overflow)
+    packed = _packed(chunked, seq_length, batch_rows, positions, overflow)
     assert packed.schema == expected.schema
     assert packed.equals(expected.combine_chunks())
 
 
-def test_pack_bfd_batches_without_positions_packs_every_row_in_order():
+def test_iter_packed_bfd_without_positions_packs_every_row_in_order():
     documents = _documents(6, 1200, 5000)
     expected = _batch_by_batch(documents, np.arange(1200), 4096, 1000, "truncate")
-    assert pack_bfd_batches(documents, 4096, 1000).equals(expected.combine_chunks())
+    assert _packed(documents, 4096, 1000).equals(expected.combine_chunks())
 
 
-def test_pack_bfd_batches_refuses_columns_of_other_lengths():
+def test_iter_packed_bfd_refuses_columns_of_other_lengths():
     documents = _documents(0, 10, 8)
     uneven = documents.set_column(1, "labels", pa.array([[1]] * 10))
     with pytest.raises(ValueError, match="same length"):
-        pack_bfd_batches(uneven, 8, 4)
+        _packed(uneven, 8, 4)
 
 
-def test_pack_bfd_batches_refuses_an_unknown_overflow():
+def test_iter_packed_bfd_refuses_an_unknown_overflow():
     with pytest.raises(ValueError, match="on_seq_length_overflow"):
-        pack_bfd_batches(_documents(0, 4, 8), 8, 4, on_seq_length_overflow="wrap")
+        _packed(_documents(0, 4, 8), 8, 4, overflow="wrap")
+
+
+def test_iter_packed_bfd_yields_whole_batches_under_its_token_budget():
+    """Groups end at batch edges once they hold the budget, so each table's offsets stay small and the rows match."""
+    documents = _documents(7, 3000, 3000)
+    expected = _batch_by_batch(documents, np.arange(3000), 4096, 500, "split")
+    groups = list(iter_packed_bfd(documents, 4096, 500, on_seq_length_overflow="split", group_tokens=1_000_000))
+    assert len(groups) > 2
+    assert all(pc.sum(pc.list_value_length(group["input_ids"])).as_py() < 1_000_000 + 500 * 3000 for group in groups)
+    assert pa.concat_tables(groups).combine_chunks().equals(expected.combine_chunks())
+
+
+def test_iter_packed_bfd_reads_columns_chunked_apart_with_empty_chunks():
+    documents = _documents(8, 900, 700)
+    ids, labels = documents["input_ids"], documents["labels"]
+    table = pa.table(
+        {
+            "input_ids": pa.chunked_array([ids[:0].combine_chunks(), *ids[:400].chunks, *ids[400:].chunks]),
+            "labels": pa.chunked_array([*labels[:123].chunks, labels[:0].combine_chunks(), *labels[123:].chunks]),
+        }
+    )
+    expected = _batch_by_batch(documents, np.arange(900), 512, 100, "truncate")
+    assert _packed(table, 512, 100).equals(expected.combine_chunks())
