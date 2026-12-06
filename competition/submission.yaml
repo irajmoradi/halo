@@ -31,10 +31,10 @@ track: "opt-mistral"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Batched raw-text tokenization into Arrow rows, evenly dealt map shards and a one-pass Arrow rejection filter"
+title: "Faster raw-text bake: batched Arrow-row tokenization, evenly dealt map shards, a one-pass Arrow rejection filter and in-process best-fit-decreasing packing"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Five changes in halo/data/pipeline/ speed up the raw-text tokenize stage of scripts/before_training/prepare_dataset.py, and the baked token ids stay bit-identical. (1) Raw text is encoded a batch per tokenizer call (build_text_batch_processor) instead of one call per document; the batched Rust encode uses fewer CPU-seconds per token. (2) The batch processor returns its rows as an Arrow table of the int32 ids and int8 mask datasets stores, filled from the encoded ids with numpy, instead of a Python list per row (a copy for the EOS, a list of ones per mask) that datasets then scanned and converted back to Arrow. (3) Under the fork start method, multi-worker map workers read the map callable from memory by its cache key instead of each unpickling the captured tokenizer before its first batch; a gigatoken proxy rebuilds its Rust backend in the forked child. (4) tokenize_dataset opts in to dealing its rows to the map workers round-robin with a fixed stride of 1024 (coordinated_map(deal_rows=True)), because the 16 contiguous shards of the reference sample held 0.93x to 1.15x the mean text and the longest shard set the map's wall time. The output reads back in input order through an indices mapping; a dealt map must write one row per input row and may not read row indices, and both are enforced. (5) The rejection filter judges integer-list rows in Arrow, in-process, in one pass from list offsets and each row's first mask value, through the split's indices mapping, and returns the split unchanged when nothing is dropped. Before, datasets' filter turned every token id into a Python object on 16 workers. Other column types keep the row predicate."
+description: "Six changes in halo/data/pipeline/ speed up the packed raw-text bake of scripts/before_training/prepare_dataset.py, and the baked rows stay bit-identical (input_ids and seq_lengths). (1) Raw text is encoded a batch per tokenizer call (build_text_batch_processor) instead of one call per document; the batched Rust encode uses fewer CPU-seconds per token. (2) The batch processor returns its rows as an Arrow table of the int32 ids and int8 mask datasets stores, filled from the encoded ids with numpy, instead of a Python list per row that datasets then scanned and converted back to Arrow. (3) Under the fork start method, multi-worker map workers read the map callable from memory by its cache key instead of each unpickling the captured tokenizer before its first batch; a gigatoken proxy rebuilds its Rust backend in the forked child. (4) tokenize_dataset opts in to dealing its rows to the map workers round-robin with a fixed stride of 1024 (coordinated_map(deal_rows=True)), because the 16 contiguous shards of the reference sample held 0.93x to 1.15x the mean text and the longest shard set the map's wall time. The output reads back in input order through an indices mapping with a closed-form inverse; a dealt map must write one row per input row and may not read row indices, and both are enforced. (5) The rejection filter judges integer-list rows in Arrow, in-process, in one pass from list offsets and each row's first mask value, through the split's indices mapping, and returns the split unchanged when nothing is dropped. (6) bfd and bfd_split packing runs in-process (halo/data/pipeline/bfd_packing.py) instead of on a 16-worker pool whose start and join cost three times the packing itself: bins come from row lengths alone, with a bisect over the distinct free spaces that returns exactly what TRL's segment tree returns, batch by batch as TRL's map packs, and the packed rows are sliced from their own chunks and written in groups of about 2^26 tokens, so memory stays bounded and no offset overflows."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,7 +54,7 @@ base_commit: "b33183caa566f75af85d7d9d71b53f28ac91bd47"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/reference/compare.py measure mistral-small-4-tokenization-cpu16"       # ONE command that reproduces your result
+  command: "python scripts/benchmarks/reference/compare.py measure mistral-small-4-data-processing-cpu16"       # ONE command that reproduces your result
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "Modal CPU container, 24 vCPU, 32 GB, no GPU (the kit pins 16 CPUs)"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
@@ -68,23 +68,23 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
-  unit: text-tokens/s
+  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: rows/s
   repeats: 3
-  baseline: 3772595.3
-  value: 6035496.9
-  conditions: 'reference row mistral-small-4-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
-    workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
-    repeats per side, base b33183caa566f75af85d7d9d71b53f28ac91bd47, gain 1.5998 (+59.98%): the geometric mean of the speedups
+  baseline: 3320.8
+  value: 5718.2
+  conditions: 'reference row mistral-small-4-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16
+    map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base b33183caa566f75af85d7d9d71b53f28ac91bd47, gain 1.7219 (+72.19%): the geometric mean of the speedups
     of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
     repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 57.9/45.7, 49.1. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 10.4/12.2. The head''s warm-up launch in the clock over its measured median: whole sample 1.00. CPU
-    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.71/0.68 by process tree, -/- by cgroup.'
+    head''s warm-up launch: whole sample 52.1/39.3, 39.0. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 12.6/12.8. The head''s warm-up launch in the clock over its measured median: whole sample 0.96. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.73/0.70 by process tree, -/- by cgroup.'
   points:
   - label: whole sample
-    baseline: 3772595.3
-    value: 6035496.9
+    baseline: 3320.8
+    value: 5718.2
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
@@ -98,7 +98,7 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: "tokenization"
+  category: "data-processing"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
   dataset: "HuggingFaceFW/fineweb-edu"
@@ -166,9 +166,9 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: ["competition/artifacts/final-median", "competition/artifacts/other-models", "competition/artifacts/development"]       # paths with logs, traces or profiles
 agents: [{name: "Claude Code", model: "claude-opus-5-5"}]          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "All numbers come from the reference kit (compare.py run, 3 interleaved repeats per side after one warm-up launch each, base_commit and the head in the same Modal CPU container). Every check passed on every row (inputs, batch_digests, cold_launches, whole_launch), so the baked token ids match the base. The headline is the median of three runs of the submitted code (commit 3f62d3ad) in three fresh containers with caches on local disk: 1.600x on mistral-small-4-tokenization-cpu16 (runs 1.548x, 1.600x, 1.653x; the result block is the median run, noise margin 6.6%), and on mistral-small-4-data-processing-cpu16 2,612.0 to 4,306.3 rows/s, 1.649x (runs 1.623x, 1.649x, 1.722x; noise margin 8.7%). A whole kit run took about 11 minutes. Change (2) was kept by a rule fixed before its confirmation runs: eight same-container runs against the previous head 2f994e5a, geometric mean 1.052x, 7 of 8 faster. The other tokenizers' tokenization rows at 3f62d3ad, one run each: gpt-oss-20b 1.432x, gemma4-26b-a4b 2.123x, nemotron-3.5-lightning 1.553x, inkling2-small 1.623x, qwen3-4b 1.720x. Modal containers differed by up to about 30% in CPU speed, so only ratios inside one container are evidence; the kit's own reference node is faster than these containers. Measured and dropped: bigger tokenizer batches, gc.freeze in workers, a larger parquet decode batch, a larger BPE cache, calling the Rust backend's encode_batch or encode_batch_fast directly (no faster than the transformers call on one core), and loading the tokenizer and the sample concurrently (0.07 s). gigatoken was not used because the row's config pins tokenizer_backend: hf. Earlier finals' runs are under competition/artifacts/development."
-limitations: "The batched encode applies to raw text (mode: text); chat-mode tokenization keeps its per-row processor and gets the forked callable, the deal and the Arrow filter. Dealing is opt-in and used by tokenize_dataset only; a DatasetDict, a Json-typed input, a split of 1,024 rows or fewer and a single-process map are mapped undealt. Under the spawn start method workers still receive the callable pickled, once per map. The dealt split reads back through an indices mapping, an in-memory index of 8 bytes per row. The filter's Arrow path covers integer-list ids and masks; other column types keep the row predicate on workers. Measured on Modal CPU containers only, not on the judges' node, and only on the CPU preparation rows. A profile of the base put about 85% of a worker's time in the Rust encode itself, which no change here touches."
+notes: "All numbers come from the reference kit (compare.py run, 3 interleaved repeats per side after one warm-up launch each, base_commit and the head in the same Modal CPU container). Every check passed on every run (inputs, batch_digests, cold_launches, whole_launch), so the baked rows match the base. The headline is the median of three runs of the submitted code (commit 0894fa9e) in three fresh containers with caches on local disk: 1.722x on mistral-small-4-data-processing-cpu16 (runs 1.704x, 1.722x, 1.754x; the result block is the median run, noise margin 10.0%), and on mistral-small-4-tokenization-cpu16 3,702,851.2 to 6,189,828.8 text-tokens/s, 1.672x (runs 1.603x, 1.672x, 1.698x; noise margin 5.8%). Two changes were kept by rules fixed before their confirmation runs: the Arrow-row batch processor, eight same-container runs against the previous head 2f994e5a, geometric mean 1.052x, 7 of 8 faster; the in-process packing, four runs on the data-processing row against 3f62d3ad, 1.021x, 1.049x, 1.032x, 1.096x (geometric mean 1.049x). The other tokenizers' tokenization rows, at 3f62d3ad, whose tokenization path is the submitted one, one run each: gpt-oss-20b 1.432x, gemma4-26b-a4b 2.123x, nemotron-3.5-lightning 1.553x, inkling2-small 1.623x, qwen3-4b 1.720x. Modal containers differed by up to about 30% in CPU speed, so only ratios inside one container are evidence. Modal's sandbox does not enforce the kit's CPU pin (more map workers than pinned CPUs kept about 20 CPUs busy on a 16-CPU pin), so the submission keeps one worker per pinned CPU and measured nothing that relies on extra CPUs. Measured and dropped: bigger tokenizer batches, gc.freeze in workers, a larger parquet decode batch, a larger BPE cache, calling the Rust backend's encode_batch or encode_batch_fast directly, loading the tokenizer and the sample concurrently in a thread (0.07 s) or with the sample prepared in a forked child (0.23 s). gigatoken was not used because the row's config pins tokenizer_backend: hf. Earlier finals' runs are under competition/artifacts/development."
+limitations: "The batched encode applies to raw text (mode: text); chat-mode tokenization keeps its per-row processor and gets the forked callable, the deal and the Arrow filter. Dealing is opt-in and used by tokenize_dataset only; a DatasetDict, a Json-typed input, a split of 1,024 rows or fewer and a single-process map are mapped undealt. Under the spawn start method workers still receive the callable pickled, once per map. The dealt split reads back through an indices mapping, an in-memory index of 8 bytes per row. The filter's Arrow path covers integer-list ids and masks; other column types keep the row predicate on workers. Measured on Modal CPU containers only, not on the judges' node, and only on the CPU preparation rows. A profile of the base put about 85% of a worker's time in the Rust encode itself, which no change here touches. In-process packing covers bfd and bfd_split; wrapped packing keeps its worker pool."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "mistralai/Mistral-Small-4-119B-2603", reference_row: "mistral-small-4-tokenization-cpu16"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "mistralai/Mistral-Small-4-119B-2603", reference_row: "mistral-small-4-data-processing-cpu16"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
