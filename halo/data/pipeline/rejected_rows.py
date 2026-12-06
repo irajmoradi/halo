@@ -116,32 +116,32 @@ def _scan_rows_with_nonzero(lists: pa.ListArray | pa.LargeListArray) -> np.ndarr
     return seen[offsets[1:]] > seen[offsets[:-1]]
 
 
-def _rows_with_nonzero(lists: pa.ListArray | pa.LargeListArray) -> np.ndarray:
+def _rows_with_nonzero(lists: pa.ChunkedArray) -> np.ndarray:
     """:func:`_scan_rows_with_nonzero`, settled by each row's first value where it is non-zero: only a row opening
-    with a zero or null (a rejection row, a left-padded one) is scanned, so a mask of ones costs one read per row."""
-    offsets = lists.offsets.to_numpy()
-    starts, ends = offsets[:-1], offsets[1:]
-    keep = np.zeros(len(starts), dtype=bool)
-    opened = np.flatnonzero(ends > starts)
-    first = lists.values.take(pa.array(starts[opened]))
-    keep[opened] = pc.fill_null(pc.not_equal(first, 0), False).to_numpy(zero_copy_only=False)
-    undecided = np.flatnonzero((ends > starts) & ~keep)
+    with a zero or null (a rejection row, a left-padded one) is scanned, so a mask of ones costs one read per row. Runs
+    on the chunks as they are: a batch gathered through an indices mapping holds a chunk per row, and concatenating
+    them would copy, and page in, every value of the column."""
+    lengths = pc.fill_null(pc.list_value_length(lists), 0).to_numpy()
+    keep = np.zeros(len(lengths), dtype=bool)
+    first = pc.list_flatten(pc.list_slice(lists, 0, 1))
+    keep[lengths > 0] = pc.fill_null(pc.not_equal(first, 0), False).to_numpy()
+    undecided = np.flatnonzero((lengths > 0) & ~keep)
     if len(undecided):
-        keep[undecided] = _scan_rows_with_nonzero(lists.take(pa.array(undecided)))
+        keep[undecided] = _scan_rows_with_nonzero(lists.take(pa.array(undecided)).combine_chunks())
     return keep
 
 
 def valid_example_mask(batch: pa.Table, filter_field: str = "input_ids") -> list[bool]:
-    """:func:`is_valid_example` over an Arrow batch. A ``filter_field`` of integer lists is judged in Arrow, so no id
-    becomes a Python object: a non-null, non-empty list, beside an ``attention_mask`` that is absent, null or holds a
-    non-zero value. Any other column type is judged row by row."""
-    ids = batch.column(filter_field).combine_chunks()
-    mask = batch.column("attention_mask").combine_chunks() if "attention_mask" in batch.column_names else None
+    """:func:`is_valid_example` over an Arrow batch. A ``filter_field`` of integer lists is judged in Arrow, from list
+    offsets and first values only, so no id becomes a Python object: a non-null, non-empty list, beside an
+    ``attention_mask`` that is absent, null or holds a non-zero value. Any other column type is judged row by row."""
+    ids = batch.column(filter_field)
+    mask = batch.column("attention_mask") if "attention_mask" in batch.column_names else None
     if not _is_integer_list(ids.type) or (mask is not None and not _is_integer_list(mask.type)):
         return [is_valid_example(row, filter_field) for row in batch.to_pylist()]
-    keep = pc.fill_null(pc.greater(pc.list_value_length(ids), 0), False).to_numpy(zero_copy_only=False)
+    keep = pc.fill_null(pc.greater(pc.list_value_length(ids), 0), False).to_numpy()
     if mask is not None:
-        keep &= mask.is_null().to_numpy(zero_copy_only=False) | _rows_with_nonzero(mask)
+        keep &= mask.is_null().to_numpy() | _rows_with_nonzero(mask)
     return keep.tolist()
 
 

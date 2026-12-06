@@ -148,6 +148,23 @@ def test_valid_example_mask_matches_the_row_predicate_on_every_slice(list_type):
     ]
 
 
+@pytest.mark.parametrize("list_type", [pa.list_, pa.large_list])
+def test_valid_example_mask_reads_a_batch_gathered_row_by_row(list_type):
+    """A batch read through an indices mapping arrives as one chunk per row, in any order: the mask judges each row
+    where it lies, without first concatenating the chunks."""
+    rows = list(reversed(_MASK_ROWS * 2))
+    table = pa.table(
+        {
+            "input_ids": pa.array([row["input_ids"] for row in rows], list_type(pa.int32())),
+            "attention_mask": pa.array([row["attention_mask"] for row in rows], list_type(pa.int8())),
+        }
+    )
+    gathered = pa.Table.from_batches([table.slice(index, 1).to_batches()[0] for index in range(len(rows))])
+
+    assert gathered.column("attention_mask").num_chunks == len(rows)
+    assert valid_example_mask(gathered) == [is_valid_example(row) for row in rows]
+
+
 def test_valid_example_mask_judges_other_columns_row_by_row():
     """A filter field that is not a list of integers keeps the row predicate's content rules."""
     rows = [{"prompt": "hello"}, {"prompt": "   "}, {"prompt": None}, {"prompt": "x"}]
