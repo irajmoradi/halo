@@ -142,8 +142,8 @@ def test_valid_example_mask_matches_the_row_predicate_on_every_slice(list_type):
     expected = [is_valid_example(row) for row in rows]
     for start in range(len(rows)):
         for length in (1, 4, len(rows) - start):
-            assert valid_example_mask(table.slice(start, length)) == expected[start : start + length]
-    assert valid_example_mask(table.drop_columns(["attention_mask"])) == [
+            assert valid_example_mask(table.slice(start, length)).tolist() == expected[start : start + length]
+    assert valid_example_mask(table.drop_columns(["attention_mask"])).tolist() == [
         is_valid_example({"input_ids": row["input_ids"]}) for row in rows
     ]
 
@@ -162,7 +162,31 @@ def test_valid_example_mask_reads_a_batch_gathered_row_by_row(list_type):
     gathered = pa.Table.from_batches([table.slice(index, 1).to_batches()[0] for index in range(len(rows))])
 
     assert gathered.column("attention_mask").num_chunks == len(rows)
-    assert valid_example_mask(gathered) == [is_valid_example(row) for row in rows]
+    assert valid_example_mask(gathered).tolist() == [is_valid_example(row) for row in rows]
+
+
+def test_filter_valid_rows_judges_a_split_through_its_indices_mapping():
+    """A split read through an indices mapping keeps its valid rows in its own order and format."""
+    rows = _MASK_ROWS * 3
+    dataset = Dataset.from_dict(
+        {
+            "input_ids": [row["input_ids"] for row in rows],
+            "attention_mask": [row["attention_mask"] for row in rows],
+            "position": list(range(len(rows))),
+        }
+    )
+    order = [(7 * index) % len(dataset) for index in range(len(dataset))]
+    shuffled = dataset.select(order).with_format("numpy", columns=["position"], output_all_columns=True)
+
+    filtered = coordinated_filter_valid_rows(shuffled)
+
+    assert list(filtered["position"]) == [position for position in order if is_valid_example(rows[position])]
+    assert filtered.format == shuffled.format
+
+
+def test_filter_valid_rows_keeps_a_split_with_nothing_to_drop():
+    dataset = Dataset.from_dict({"input_ids": [[1], [2, 3]], "attention_mask": [[1], [1, 1]]})
+    assert coordinated_filter_valid_rows(dataset) is dataset
 
 
 def test_filter_valid_rows_judges_other_columns_row_by_row():

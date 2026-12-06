@@ -140,15 +140,15 @@ def _rows_with_nonzero(lists: pa.ChunkedArray) -> np.ndarray:
     return keep
 
 
-def valid_example_mask(batch: pa.Table, filter_field: str = "input_ids") -> list[bool]:
-    """:func:`is_valid_example` over an Arrow batch that :func:`is_judged_in_arrow` accepts, from list offsets and
+def valid_example_mask(table: pa.Table, filter_field: str = "input_ids") -> np.ndarray:
+    """:func:`is_valid_example` per row of an Arrow table that :func:`is_judged_in_arrow` accepts, from list offsets and
     first mask values only, so no id becomes a Python object: a non-null, non-empty ``filter_field`` list beside an
     ``attention_mask`` that is absent, null or holds a non-zero value."""
-    keep = pc.fill_null(pc.greater(pc.list_value_length(batch.column(filter_field)), 0), False).to_numpy()
-    if "attention_mask" in batch.column_names:
-        mask = batch.column("attention_mask")
+    keep = pc.fill_null(pc.greater(pc.list_value_length(table.column(filter_field)), 0), False).to_numpy()
+    if "attention_mask" in table.column_names:
+        mask = table.column("attention_mask")
         keep &= mask.is_null().to_numpy() | _rows_with_nonzero(mask)
-    return keep.tolist()
+    return keep
 
 
 def dataset_total_size(dataset: Dataset | DatasetDict) -> int:

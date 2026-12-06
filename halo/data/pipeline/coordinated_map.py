@@ -295,6 +295,33 @@ def _with_undecoded_images(dataset: Dataset | DatasetDict) -> Dataset | DatasetD
     return view
 
 
+def _dealing_order(num_rows: int, num_proc: int) -> np.ndarray:
+    """The rows reordered to deal them to ``num_proc`` workers in turn: every ``num_proc``-th row from each start, start
+    by start. datasets cuts a multi-worker map's input into contiguous shards whose sizes are exactly these residue
+    classes', so each worker samples the whole split, and no stretch of long documents sets the map's wall time."""
+    return np.concatenate([np.arange(start, num_rows, num_proc) for start in range(num_proc)])
+
+
+def _dealt_map_work(
+    dataset: Dataset, fn: Callable, desc: str | None, op_kwargs: dict, num_proc: int, operation_name: str
+) -> Callable[..., Dataset]:
+    """datasets' map of ``fn`` over ``dataset``'s rows dealt to ``num_proc`` workers, as
+    :func:`coordinated_dataset_operation` work: its output reads back in the input's order through an indices mapping.
+    Raises when the map does not write one row per input row, as no order could be given back."""
+
+    def run(**kwargs) -> Dataset:
+        order = _dealing_order(len(dataset), num_proc)
+        mapped = dataset.select(order).map(fn, desc=desc, **op_kwargs, **kwargs)
+        if len(mapped) != len(order):
+            raise ValueError(
+                f"{operation_name} deals its rows (deal_rows=True) and wrote {len(mapped)} rows for {len(order)}: a "
+                f"dealt map writes one row per input row. Map without deal_rows."
+            )
+        return mapped.select(np.argsort(order))
+
+    return run
+
+
 def _cached_map_or_filter(
     operation: str,
     dataset: Dataset | DatasetDict,
@@ -304,6 +331,7 @@ def _cached_map_or_filter(
     op_kwargs: dict,
     cache_key_extras: dict | None = None,
     decode_images: bool = True,
+    deal_rows: bool = False,
 ) -> Dataset | DatasetDict:
     """Shared body of the map and filter seams, so they cannot drift on which kwargs they refuse, which callables they
     reject or what enters the cache name."""
@@ -323,10 +351,20 @@ def _cached_map_or_filter(
             f"op's own num_proc parameter."
         )
     reject_self_capturing_fn(fn, num_proc, operation_name)
+    if deal_rows and op_kwargs.get("with_indices"):
+        raise ValueError(
+            f"{operation_name} deals its rows (deal_rows=True) and reads their indices (with_indices=True): a dealt "
+            f"row's index is its place in the deal. Drop one of the two."
+        )
     # A map given ``features`` types every column by them.
     pinned = op_kwargs.get("features") if operation == "map" else None
     json_typed = operation == "map" and pinned is None and has_json_columns(dataset)
     json_pinned = pinned is not None and has_json_leaves(pinned)
+    # The cache holds a dealt map's rows in dealt order, so the deal's stride keys it: every rank, a follower mapping
+    # on fewer workers included, restores that order from the configured worker count.
+    dealt = deal_rows and isinstance(dataset, Dataset) and not json_typed and _maps_in_workers(num_proc)
+    if dealt:
+        cache_key_extras = {**(cache_key_extras or {}), "dealt_to_workers": num_proc}
     cache_file_name = map_cache_file_name(
         operation,
         fn,
@@ -348,7 +386,10 @@ def _cached_map_or_filter(
     else:
         if json_pinned:
             fn = build_pinned_map_fn(fn, pinned, batched=op_kwargs.get("batched", False))
-        work = _operation_work(operation, source, fn, desc, op_kwargs)
+        if dealt:
+            work = _dealt_map_work(source, fn, desc, op_kwargs, num_proc, operation_name)
+        else:
+            work = _operation_work(operation, source, fn, desc, op_kwargs)
 
     return coordinated_dataset_operation(
         work,
@@ -366,12 +407,17 @@ def coordinated_map(
     num_proc: int = DATASET_NUM_PROC,
     cache_key_extras: dict | None = None,
     decode_images: bool = True,
+    deal_rows: bool = False,
     **map_kwargs,
 ) -> Dataset | DatasetDict:
     """COLLECTIVE: a deterministically-cached ``dataset.map``; ``cache_key_extras`` keys the output-affecting tunables
     the function's source and closure do not show. ``decode_images=False`` hands ``map_fn`` each ``Image`` value as
-    stored, ``{"bytes", "path"}``, so an image it passes on keeps its encoded bytes; it needs ``features`` pinned."""
-    return _cached_map_or_filter("map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras, decode_images)
+    stored, ``{"bytes", "path"}``, so an image it passes on keeps its encoded bytes; it needs ``features`` pinned.
+    ``deal_rows=True``, for a map that writes one row per input row and reads no row index, deals a ``Dataset``'s rows
+    to the workers in turn, so each samples the whole split; the output reads back through an indices mapping."""
+    return _cached_map_or_filter(
+        "map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras, decode_images, deal_rows
+    )
 
 
 def coordinated_filter(
@@ -385,13 +431,14 @@ def coordinated_filter(
     return _cached_map_or_filter("filter", dataset, filter_fn, desc, num_proc, filter_kwargs)
 
 
-def _restore_format(dataset: Dataset, source_format: dict) -> Dataset:
-    return dataset.with_format(
-        source_format["type"],
-        columns=source_format["columns"],
-        output_all_columns=source_format["output_all_columns"],
-        **source_format["format_kwargs"],
-    )
+def _keep_valid_rows(dataset: Dataset, filter_field: str, **_cache_settings) -> Dataset:
+    """The rows :func:`valid_example_mask` keeps, judged in one pass over ``dataset``'s own table and read through its
+    indices mapping, so no batch is gathered into the split's order; ``dataset`` itself when it keeps every row. Every
+    rank judges for itself in memory, as the verdicts cost milliseconds: the operation's cache settings go unused."""
+    keep = valid_example_mask(dataset.data.table, filter_field)
+    if dataset._indices is not None:
+        keep = keep[dataset._indices.column(0).to_numpy()]
+    return dataset if keep.all() else dataset.select(np.flatnonzero(keep), keep_in_memory=True)
 
 
 def coordinated_filter_valid_rows(
@@ -401,8 +448,8 @@ def coordinated_filter_valid_rows(
     num_proc: int = DATASET_NUM_PROC,
 ) -> Dataset | DatasetDict:
     """COLLECTIVE: :func:`coordinated_filter` dropping the rejection rows (:func:`is_valid_example`), keeping the
-    input's format. A split of integer-list ids is judged in Arrow batches in-process (:func:`valid_example_mask`): no
-    id becomes a Python object, and the mask costs milliseconds per hundred thousand rows, far less than starting a
+    input's format. A split of integer-list ids is judged in Arrow in-process (:func:`_keep_valid_rows`): no id
+    becomes a Python object, and the verdicts cost milliseconds per hundred thousand rows, far less than starting a
     worker pool. Any other split is judged row by row on ``num_proc`` workers, from its decoded values."""
     if isinstance(dataset, DatasetDict):
         return DatasetDict(
@@ -415,14 +462,15 @@ def coordinated_filter_valid_rows(
         return coordinated_filter(
             dataset, functools.partial(is_valid_example, filter_field=filter_field), desc=desc, num_proc=num_proc
         )
-    filtered = coordinated_filter(
-        dataset.with_format("arrow"),
-        functools.partial(valid_example_mask, filter_field=filter_field),
-        desc=desc,
-        num_proc=1,
-        batched=True,
+    return coordinated_dataset_operation(
+        functools.partial(_keep_valid_rows, dataset, filter_field),
+        dataset=dataset,
+        operation_name=f"filter operation ({desc})" if desc else "filter operation",
+        num_proc=None,
+        cache_file_name=map_cache_file_name(
+            "filter", valid_example_mask, dataset, desc, {"filter_field": filter_field}
+        ),
     )
-    return _restore_format(filtered, dataset.format)
 
 
 def _run_or_record(work: Callable[[], Any], label: str) -> tuple[Any, BaseException | None]:

@@ -236,6 +236,7 @@ def tokenize_dataset(
         # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
         remove_columns=list(dataset.column_names),
         batched=config.mode == "text",
+        deal_rows=True,
     )
     tokenized = _drop_rejected_rows(
         tokenized,
