@@ -150,7 +150,10 @@ def _reject_fully_masked_labels(tokenized: Dataset, split_name: str) -> None:
 
 
 def _row_processor(
-    config: PreprocessingConfig, tokenizer: PreTrainedTokenizer, eos_token_ids: frozenset[int] | None
+    config: PreprocessingConfig,
+    tokenizer: PreTrainedTokenizer,
+    eos_token_ids: frozenset[int] | None,
+    read_tokens: int | None,
 ) -> Callable:
     """A packed raw-text artifact leaves the overflow to the strategy."""
     if config.mode == "text":
@@ -160,6 +163,7 @@ def _row_processor(
             text_field=config.text_field,
             append_eos=config.append_eos,
             truncate=not config.pack_sequences,
+            read_tokens=read_tokens,
         )
     return build_chat_row_processor(
         tokenizer=tokenizer,
@@ -218,8 +222,10 @@ def tokenize_dataset(
     split_name: str = "train",
     *,
     eos_token_ids: frozenset[int] | None = None,
+    read_tokens: int | None = None,
 ) -> Dataset:
     """Input_ids and attention_mask, plus labels under ``train_on_completions_only``; resolves unset terminators.
+    ``read_tokens`` promises that only each row's first so many tokens are read, so a raw-text row may hold fewer.
     Refuses ``reasoning_effort_field`` under a template that renders no level, as run setup does, since a run training
     the baked rows renders none of them."""
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
@@ -230,7 +236,7 @@ def tokenize_dataset(
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
     tokenized = coordinated_map(
         dataset,
-        _row_processor(config, tokenizer, eos_token_ids),
+        _row_processor(config, tokenizer, eos_token_ids, read_tokens),
         desc=f"tokenizing {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
         # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.

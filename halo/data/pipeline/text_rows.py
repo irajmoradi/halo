@@ -21,6 +21,7 @@ from halo.data.conversation import (
     reject_image_content,
     resolve_json_value,
 )
+from halo.data.pipeline.line_prefix import encode_line_prefixes, supports_line_prefix_encoding
 from halo.data.pipeline.rejected_rows import build_rejection_row
 from halo.models.introspection.context_window import is_bounded_length
 
@@ -161,29 +162,36 @@ def build_text_batch_processor(
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
+    read_tokens: int | None = None,
 ) -> Callable[[dict[str, list]], pa.Table]:
     """Batched map for raw-text (pretraining) documents, one tokenizer call per batch: a trailing EOS per document so
     packing keeps boundaries, the typed rejection row for empty text. ``truncate=False`` when packing leaves the
     overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it). Returns an Arrow table of int32 ids and an
     int8 mask, the types ``datasets`` stores these columns as; a returned table replaces the batch rather than
-    merging into it, so a map over it removes every input column."""
+    merging into it, so a map over it removes every input column. ``read_tokens``, for a consumer that reads only each
+    row's first tokens (``bfd`` packing), lets a longer document stop at a line start past them, where the tokenizer
+    supports it: the ids read stay the same."""
     eos_id = tokenizer.eos_token_id
     add_eos = append_eos and eos_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = (max_length - 1 if add_eos else max_length) if truncate else None
     if cap is not None and cap < 0:
         raise ValueError(f"max_length={max_length} leaves no room for a token; it must be at least 1.")
+    needed = cap if cap is not None else read_tokens
+    by_lines = needed is not None and supports_line_prefix_encoding(tokenizer)
 
     def process_batch(batch: dict[str, list]) -> pa.Table:
         texts = batch.get(text_field)
         if texts is None:
             texts = [None] * len(next(iter(batch.values())))
         kept = [i for i, text in enumerate(texts) if isinstance(text, str) and text]
-        encoded = (
-            tokenizer([texts[i] for i in kept], add_special_tokens=False, truncation=False)["input_ids"]
-            if kept
-            else []
-        )
+        kept_texts = [texts[i] for i in kept]
+        if not kept:
+            encoded = []
+        elif by_lines:
+            encoded = encode_line_prefixes(tokenizer, kept_texts, needed)
+        else:
+            encoded = tokenizer(kept_texts, add_special_tokens=False, truncation=False)["input_ids"]
         encoded_counts = np.fromiter(map(len, encoded), dtype=np.int64, count=len(encoded))
         token_counts = encoded_counts if cap is None else np.minimum(encoded_counts, cap)
         rejection = build_rejection_row()
