@@ -348,8 +348,8 @@ def test_text_batch_processor_rows_do_not_depend_on_the_batch(truncate, append_e
     texts = ["one two three", "", None, " ".join(["w"] * 20), "solo", "   ", "a b"]
     process = build_text_batch_processor(_WordTokenizer(), max_length=8, append_eos=append_eos, truncate=truncate)
 
-    whole = process({"text": texts, "id": list(range(len(texts)))})
-    alone = [process({"text": [text]}) for text in texts]
+    whole = process({"text": texts, "id": list(range(len(texts)))}).to_pydict()
+    alone = [process({"text": [text]}).to_pydict() for text in texts]
 
     assert whole == {key: [row[key][0] for row in alone] for key in ("input_ids", "attention_mask")}
     eos = [_WordTokenizer.eos_token_id] if append_eos else []
@@ -365,7 +365,16 @@ def test_text_batch_processor_rows_do_not_depend_on_the_batch(truncate, append_e
 def test_text_batch_processor_without_the_text_column_rejects_every_row():
     """A wrong ``text_field`` yields rejection rows, which tokenize_dataset then refuses loudly."""
     process = build_text_batch_processor(_WordTokenizer(), max_length=8, text_field="body")
-    assert process({"text": ["a b", "c"]}) == {"input_ids": [[0], [0]], "attention_mask": [[0], [0]]}
+    assert process({"text": ["a b", "c"]}).to_pydict() == {"input_ids": [[0], [0]], "attention_mask": [[0], [0]]}
+
+
+def test_text_batch_processor_writes_the_types_datasets_stores_for_token_lists():
+    """The table carries the int32 ids and int8 mask datasets narrows these columns to from Python lists, so a map
+    stores what it stored before; an all-rejected batch has the same schema."""
+    process = build_text_batch_processor(_WordTokenizer(), max_length=8)
+    expected = Dataset.from_dict({"input_ids": [[1, 2]], "attention_mask": [[1, 1]]}).data.schema
+    assert process({"text": ["a b", ""]}).schema == expected
+    assert process({"text": ["", None]}).schema == expected
 
 
 def test_tokenize_dataset_all_rejected_still_fails_loud():

@@ -1,9 +1,12 @@
 """Text row processors: the per-row chat render and tokenization a coordinated map runs over a text corpus."""
 
 import functools
+import itertools
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
+import pyarrow as pa
 from transformers import PreTrainedTokenizer
 
 from halo.data.chat_render import (
@@ -158,16 +161,22 @@ def build_text_batch_processor(
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
-) -> Callable[[dict[str, list]], dict[str, list]]:
+) -> Callable[[dict[str, list]], pa.Table]:
     """Batched map for raw-text (pretraining) documents, one tokenizer call per batch: a trailing EOS per document so
     packing keeps boundaries, the typed rejection row for empty text. ``truncate=False`` when packing leaves the
-    overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it)."""
+    overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it). Returns the batch as an Arrow table of the
+    types ``datasets`` stores these columns as (int32 ids, int8 mask), built from the ids in one pass: no per-row
+    list is made for the output and ``datasets`` converts none. A map over it must remove every input column, as a
+    returned table replaces the batch rather than merging into it."""
     eos_id = tokenizer.eos_token_id
     add_eos = append_eos and eos_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = (max_length - 1 if add_eos else max_length) if truncate else None
+    rejection = build_rejection_row()
+    rejected_ids = np.asarray(rejection["input_ids"], dtype=np.int32)
+    rejected_mask = np.asarray(rejection["attention_mask"], dtype=np.int8)
 
-    def process_batch(batch: dict[str, list]) -> dict[str, list]:
+    def process_batch(batch: dict[str, list]) -> pa.Table:
         texts = batch.get(text_field)
         if texts is None:
             texts = [None] * len(next(iter(batch.values())))
@@ -177,19 +186,33 @@ def build_text_batch_processor(
             if kept
             else []
         )
-        by_row = dict(zip(kept, encoded, strict=True))
-        rows = {"input_ids": [], "attention_mask": []}
-        for index in range(len(texts)):
-            ids = by_row.get(index)
-            if ids is None:
-                row = build_rejection_row()
-            else:
-                ids = ids[:cap] if cap is not None and len(ids) > cap else ids
-                if add_eos:
-                    ids = [*ids, eos_id]
-                row = {"input_ids": ids, "attention_mask": [1] * len(ids)}
-            rows["input_ids"].append(row["input_ids"])
-            rows["attention_mask"].append(row["attention_mask"])
-        return rows
+        token_counts = np.fromiter(map(len, encoded), dtype=np.int64, count=len(encoded))
+        if cap is not None and len(encoded) and token_counts.max() > cap:
+            encoded = [ids[:cap] for ids in encoded]
+            token_counts = np.minimum(token_counts, cap)
+        is_kept = np.zeros(len(texts), dtype=bool)
+        is_kept[kept] = True
+        lengths = np.full(len(texts), len(rejected_ids), dtype=np.int64)
+        lengths[is_kept] = token_counts + add_eos
+        offsets = np.zeros(len(texts) + 1, dtype=np.int64)
+        np.cumsum(lengths, out=offsets[1:])
+        row_of_slot = np.repeat(np.arange(len(texts)), lengths)
+        slot_in_row = np.arange(offsets[-1]) - offsets[row_of_slot]
+        ids = np.where(is_kept[row_of_slot], 0, rejected_ids[np.minimum(slot_in_row, len(rejected_ids) - 1)])
+        ids = ids.astype(np.int32)
+        mask = np.where(is_kept[row_of_slot], 1, rejected_mask[np.minimum(slot_in_row, len(rejected_mask) - 1)])
+        token_slots = is_kept[row_of_slot] & (slot_in_row < np.repeat(lengths - add_eos, lengths))
+        ids[token_slots] = np.fromiter(
+            itertools.chain.from_iterable(encoded), dtype=np.int32, count=int(token_counts.sum())
+        )
+        if add_eos:
+            ids[offsets[1:][is_kept] - 1] = eos_id
+        list_offsets = pa.array(offsets.astype(np.int32))
+        return pa.table(
+            {
+                "input_ids": pa.ListArray.from_arrays(list_offsets, pa.array(ids)),
+                "attention_mask": pa.ListArray.from_arrays(list_offsets, pa.array(mask.astype(np.int8))),
+            }
+        )
 
     return process_batch
