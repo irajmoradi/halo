@@ -116,7 +116,7 @@ def is_judged_in_arrow(schema: pa.Schema, filter_field: str = "input_ids") -> bo
 
 def _scan_rows_with_nonzero(lists: pa.ListArray | pa.LargeListArray) -> np.ndarray:
     """Per row of an integer-list array, whether it holds a non-zero value, a null value counting as zero. Reads only
-    the span of child values the rows' offsets cover: a batch is a slice of a much longer column."""
+    the span of child values the rows' offsets cover, as an array may be a slice of a longer column."""
     offsets = lists.offsets.to_numpy()
     values = lists.values.slice(offsets[0], offsets[-1] - offsets[0])
     nonzero = pc.fill_null(pc.not_equal(values, 0), False).to_numpy(zero_copy_only=False)
@@ -128,8 +128,7 @@ def _scan_rows_with_nonzero(lists: pa.ListArray | pa.LargeListArray) -> np.ndarr
 def _rows_with_nonzero(lists: pa.ChunkedArray) -> np.ndarray:
     """:func:`_scan_rows_with_nonzero`, settled by each row's first value where it is non-zero: only a row opening
     with a zero or null (a rejection row, a left-padded one) is scanned, so a mask of ones costs one read per row. Runs
-    on the chunks as they are: a batch gathered through an indices mapping holds a chunk per row, and concatenating
-    them would copy, and page in, every value of the column."""
+    on the chunks as they are, as concatenating them would copy, and page in, every value of the column."""
     lengths = pc.fill_null(pc.list_value_length(lists), 0).to_numpy()
     keep = np.zeros(len(lengths), dtype=bool)
     first = pc.list_flatten(pc.list_slice(lists, 0, 1))
@@ -142,8 +141,9 @@ def _rows_with_nonzero(lists: pa.ChunkedArray) -> np.ndarray:
 
 def valid_example_mask(table: pa.Table, filter_field: str = "input_ids") -> np.ndarray:
     """:func:`is_valid_example` per row of an Arrow table that :func:`is_judged_in_arrow` accepts, from list offsets and
-    first mask values only, so no id becomes a Python object: a non-null, non-empty ``filter_field`` list beside an
-    ``attention_mask`` that is absent, null or holds a non-zero value."""
+    first mask values, scanning only a mask that opens with a zero or null, so no id becomes a Python object: a
+    non-null, non-empty ``filter_field`` list beside an ``attention_mask`` that is absent, null or holds a non-zero
+    value."""
     keep = pc.fill_null(pc.greater(pc.list_value_length(table.column(filter_field)), 0), False).to_numpy()
     if "attention_mask" in table.column_names:
         mask = table.column("attention_mask")

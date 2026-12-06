@@ -2,11 +2,10 @@
 """A multi-worker coordinated map under the fork start method hands its workers the callable by cache key, never by
 pickle: a captured tokenizer would otherwise be pickled once, piped to every worker and rebuilt there."""
 
-import multiprocess
 import pytest
 from datasets import Dataset
 
-from halo.data.pipeline.coordinated_map import _require_forked_callable, coordinated_map
+from halo.data.pipeline.coordinated_map import _forks_workers, _require_forked_callable, coordinated_map
 
 
 @pytest.fixture(autouse=True)
@@ -24,7 +23,7 @@ class _Unpicklable:
         raise AssertionError("the map pickled its callable for a forked worker")
 
 
-@pytest.mark.skipif(multiprocess.get_start_method() != "fork", reason="the fork start method only")
+@pytest.mark.skipif(not _forks_workers(), reason="the fork start method only")
 def test_forked_workers_read_the_callable_from_memory():
     state = _Unpicklable()
     dataset = Dataset.from_dict({"value": list(range(40))})

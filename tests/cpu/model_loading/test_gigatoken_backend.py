@@ -211,6 +211,17 @@ def test_a_faithful_backend_is_accepted_without_the_package(monkeypatch):
     assert type(resolved) is tb.GigatokenTokenizerProxy
 
 
+def test_a_backend_that_diverges_only_on_batches_is_rejected(monkeypatch):
+    """Raw text is encoded a batch per call, so a backend right one text at a time is not enough."""
+    monkeypatch.setattr(
+        tb,
+        "gigatoken",
+        _FakeGigatoken(corrupt=lambda ids, kw: [row[:-1] for row in ids] if ids and isinstance(ids[0], list) else ids),
+    )
+    with pytest.raises(ValueError, match="batch"):
+        tb.resolve_tokenizer_backend(load_cached_tokenizer(MODEL_NAME), "gigatoken")
+
+
 def test_a_forked_child_rebuilds_the_backend(monkeypatch):
     """A forked map worker reads the proxy from memory; it builds its own Rust backend, as fork copies none of the
     threads the parent's may run."""

@@ -357,7 +357,8 @@ def test_text_batch_processor_rows_do_not_depend_on_the_batch(truncate, append_e
     assert whole["input_ids"][1] == whole["input_ids"][2] == [0]
     assert whole["attention_mask"][1] == whole["attention_mask"][2] == [0]
     assert len(whole["input_ids"][3]) == (8 if truncate else 20 + len(eos))
-    assert whole["input_ids"][3][-1] == (eos[0] if append_eos else whole["input_ids"][3][-1])
+    if append_eos:
+        assert whole["input_ids"][3][-1] == eos[0]
     assert whole["attention_mask"][5] == [1] * len(whole["input_ids"][5])  # whitespace is text, as per row
 
 
