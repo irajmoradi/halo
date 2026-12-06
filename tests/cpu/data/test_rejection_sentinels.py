@@ -368,6 +368,39 @@ def test_text_batch_processor_without_the_text_column_rejects_every_row():
     assert process({"text": ["a b", "c"]}).to_pydict() == {"input_ids": [[0], [0]], "attention_mask": [[0], [0]]}
 
 
+def _reference_text_rows(tokenizer, texts, max_length, append_eos, truncate):
+    """The rows one document at a time, in plain Python: what the batch processor must write."""
+    eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
+    cap = (max_length - len(eos)) if truncate else None
+    rows = {"input_ids": [], "attention_mask": []}
+    for text in texts:
+        if not (isinstance(text, str) and text):
+            ids, mask = [0], [0]
+        else:
+            ids = tokenizer([text], add_special_tokens=False, truncation=False)["input_ids"][0]
+            ids = [*(ids[:cap] if cap is not None else ids), *eos]
+            mask = [1] * len(ids)
+        rows["input_ids"].append(ids)
+        rows["attention_mask"].append(mask)
+    return rows
+
+
+@pytest.mark.parametrize("max_length", [1, 2, 5, 64])
+@pytest.mark.parametrize(("truncate", "append_eos"), [(False, True), (True, True), (True, False), (False, False)])
+def test_text_batch_processor_matches_the_rows_one_document_at_a_time(max_length, truncate, append_eos):
+    texts = ["", "a", "one two three four five six", None, "   ", " ".join(f"w{i}" for i in range(40)), "x y"] * 3
+    process = build_text_batch_processor(
+        _WordTokenizer(), max_length=max_length, append_eos=append_eos, truncate=truncate
+    )
+    expected = _reference_text_rows(_WordTokenizer(), texts, max_length, append_eos, truncate)
+    assert process({"text": texts}).to_pydict() == expected
+
+
+def test_text_batch_processor_refuses_a_max_length_with_no_room():
+    with pytest.raises(ValueError, match="at least 1"):
+        build_text_batch_processor(_WordTokenizer(), max_length=0)
+
+
 def test_text_batch_processor_writes_the_types_datasets_stores_for_token_lists():
     """The table carries the int32 ids and int8 mask datasets narrows these columns to from Python lists, so a map
     stores what it stored before; an all-rejected batch has the same schema."""

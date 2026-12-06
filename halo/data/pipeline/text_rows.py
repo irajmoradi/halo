@@ -164,17 +164,15 @@ def build_text_batch_processor(
 ) -> Callable[[dict[str, list]], pa.Table]:
     """Batched map for raw-text (pretraining) documents, one tokenizer call per batch: a trailing EOS per document so
     packing keeps boundaries, the typed rejection row for empty text. ``truncate=False`` when packing leaves the
-    overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it). Returns the batch as an Arrow table of the
-    types ``datasets`` stores these columns as (int32 ids, int8 mask), built from the ids in one pass: no per-row
-    list is made for the output and ``datasets`` converts none. A map over it must remove every input column, as a
-    returned table replaces the batch rather than merging into it."""
+    overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it). Returns an Arrow table of int32 ids and an
+    int8 mask, the types ``datasets`` stores these columns as; a returned table replaces the batch rather than
+    merging into it, so a map over it removes every input column."""
     eos_id = tokenizer.eos_token_id
     add_eos = append_eos and eos_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = (max_length - 1 if add_eos else max_length) if truncate else None
-    rejection = build_rejection_row()
-    rejected_ids = np.asarray(rejection["input_ids"], dtype=np.int32)
-    rejected_mask = np.asarray(rejection["attention_mask"], dtype=np.int8)
+    if cap is not None and cap < 0:
+        raise ValueError(f"max_length={max_length} leaves no room for a token; it must be at least 1.")
 
     def process_batch(batch: dict[str, list]) -> pa.Table:
         texts = batch.get(text_field)
@@ -186,32 +184,39 @@ def build_text_batch_processor(
             if kept
             else []
         )
-        token_counts = np.fromiter(map(len, encoded), dtype=np.int64, count=len(encoded))
-        if cap is not None and len(encoded) and token_counts.max() > cap:
-            encoded = [ids[:cap] for ids in encoded]
-            token_counts = np.minimum(token_counts, cap)
+        encoded_counts = np.fromiter(map(len, encoded), dtype=np.int64, count=len(encoded))
+        token_counts = encoded_counts if cap is None else np.minimum(encoded_counts, cap)
+        rejection = build_rejection_row()
         is_kept = np.zeros(len(texts), dtype=bool)
         is_kept[kept] = True
-        lengths = np.full(len(texts), len(rejected_ids), dtype=np.int64)
+        lengths = np.full(len(texts), len(rejection["input_ids"]), dtype=np.int64)
         lengths[is_kept] = token_counts + add_eos
         offsets = np.zeros(len(texts) + 1, dtype=np.int64)
         np.cumsum(lengths, out=offsets[1:])
-        row_of_slot = np.repeat(np.arange(len(texts)), lengths)
-        slot_in_row = np.arange(offsets[-1]) - offsets[row_of_slot]
-        ids = np.where(is_kept[row_of_slot], 0, rejected_ids[np.minimum(slot_in_row, len(rejected_ids) - 1)])
-        ids = ids.astype(np.int32)
-        mask = np.where(is_kept[row_of_slot], 1, rejected_mask[np.minimum(slot_in_row, len(rejected_mask) - 1)])
-        token_slots = is_kept[row_of_slot] & (slot_in_row < np.repeat(lengths - add_eos, lengths))
-        ids[token_slots] = np.fromiter(
-            itertools.chain.from_iterable(encoded), dtype=np.int32, count=int(token_counts.sum())
-        )
+        if offsets[-1] > np.iinfo(np.int32).max:
+            raise ValueError(
+                f"A batch of {len(texts)} documents holds {offsets[-1]} tokens, past a list array's limit."
+            )
+        tokens = np.fromiter(itertools.chain.from_iterable(encoded), dtype=np.int32, count=int(encoded_counts.sum()))
+        if cap is not None and len(tokens) > token_counts.sum():
+            starts = np.repeat(np.cumsum(encoded_counts) - encoded_counts, encoded_counts)
+            tokens = tokens[np.arange(len(tokens)) - starts < np.repeat(token_counts, encoded_counts)]
+        ids = np.zeros(offsets[-1], dtype=np.int32)
+        mask = np.ones(offsets[-1], dtype=np.int8)
+        row_starts = offsets[:-1]
+        token_slots = np.arange(len(tokens)) - np.repeat(np.cumsum(token_counts) - token_counts, token_counts)
+        ids[np.repeat(row_starts[is_kept], token_counts) + token_slots] = tokens
         if add_eos:
             ids[offsets[1:][is_kept] - 1] = eos_id
+        rejected_starts = row_starts[~is_kept]
+        for slot, (token, flag) in enumerate(zip(rejection["input_ids"], rejection["attention_mask"], strict=True)):
+            ids[rejected_starts + slot] = token
+            mask[rejected_starts + slot] = flag
         list_offsets = pa.array(offsets.astype(np.int32))
         return pa.table(
             {
                 "input_ids": pa.ListArray.from_arrays(list_offsets, pa.array(ids)),
-                "attention_mask": pa.ListArray.from_arrays(list_offsets, pa.array(mask.astype(np.int8))),
+                "attention_mask": pa.ListArray.from_arrays(list_offsets, pa.array(mask)),
             }
         )
 
