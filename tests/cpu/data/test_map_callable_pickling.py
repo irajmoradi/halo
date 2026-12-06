@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""A multi-worker coordinated map or filter pickles its callable once (``datasets`` does per worker task, about a
-second each for a captured tokenizer) and writes what a single-process run writes. The cache name comes from the
+"""A multi-worker coordinated map or filter pickles its callable at most once (``datasets`` does per worker task, about
+a second each for a captured tokenizer), never when its workers fork, and writes what a single-process run writes. The cache name comes from the
 bare callable, so ranks at different worker counts name one file."""
 
 import functools
@@ -12,7 +12,7 @@ from accelerate import PartialState
 from datasets import Dataset, DatasetDict
 
 import halo.data.pipeline.coordinated_map as coordination
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map
+from halo.data.pipeline.coordinated_map import _forks_workers, coordinated_filter, coordinated_map
 from halo.data.pipeline.map_cache_key import CACHE_KEY_ATTR, map_cache_file_name
 from tests.common.gloo import run_gloo_ranks
 
@@ -89,7 +89,7 @@ def test_a_map_pickles_its_state_once_whatever_the_worker_count(num_proc):
         fn_kwargs={"state": _CountedState(3)},
     )
     assert mapped["y"] == [3 * x + x for x in _ROWS["x"]]
-    assert _CountedState.pickles == 1
+    assert _CountedState.pickles == (0 if num_proc > 1 and _forks_workers() else 1)
 
 
 def test_every_split_of_a_dataset_dict_shares_the_one_pickle():
@@ -99,7 +99,7 @@ def test_every_split_of_a_dataset_dict_shares_the_one_pickle():
     )
     assert filtered["train"]["x"] == [x for x in _ROWS["x"] if x % 4 == 0]
     assert filtered["test"]["x"] == [0, 4]
-    assert _CountedState.pickles == 1
+    assert _CountedState.pickles == (0 if _forks_workers() else 1)
 
 
 def _rows_and_names(result: Dataset | DatasetDict) -> tuple:
@@ -180,15 +180,20 @@ def _scale_on_rank(rank: int, out_dir: str, per_node: bool) -> None:
         with_indices=True,
         fn_kwargs={"state": _CountedState(3)},
     )
-    record = {"y": list(mapped["y"]), "name": getattr(mapped, CACHE_KEY_ATTR), "pickles": _CountedState.pickles}
+    record = {
+        "y": list(mapped["y"]),
+        "name": getattr(mapped, CACHE_KEY_ATTR),
+        "pickles": _CountedState.pickles,
+        "forks": _forks_workers(),
+    }
     with open(os.path.join(out_dir, f"rank-{rank}.json"), "w") as fh:
         json.dump(record, fh)
 
 
 @pytest.mark.parametrize("per_node", [False, True], ids=["shared-filesystem", "per-node-storage"])
 def test_every_rank_holds_the_single_process_rows_under_its_cache_name(tmp_path, per_node):
-    """Every rank, writing or reading, pickles the state once and ends on the rows and cache name one process
-    writes without workers."""
+    """Every rank, writing or reading, pickles the state at most once (never when its workers fork) and ends on the
+    rows and cache name one process writes without workers."""
     reference = coordinated_map(
         _ROWS,
         _scaled,
@@ -203,7 +208,9 @@ def test_every_rank_holds_the_single_process_rows_under_its_cache_name(tmp_path,
     run_gloo_ranks(_scale_on_rank, _RANKS, str(tmp_path), per_node, env=env)
     for rank in range(_RANKS):
         record = json.loads((tmp_path / f"rank-{rank}.json").read_text())
-        assert record == {"y": list(reference["y"]), "name": getattr(reference, CACHE_KEY_ATTR), "pickles": 1}
+        assert record["y"] == list(reference["y"])
+        assert record["name"] == getattr(reference, CACHE_KEY_ATTR)
+        assert record["pickles"] == (0 if record["forks"] else 1)
 
 
 @pytest.mark.parametrize(
