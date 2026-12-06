@@ -23,10 +23,12 @@ import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, LargeList, List, load_from_disk
 from datasets import Image as ImageFeature
 from datasets import fingerprint as hf_fingerprint
+from datasets.arrow_writer import ArrowWriter
 from datasets.table import InMemoryTable
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
+from halo.data.pipeline.bfd_packing import pack_bfd_batches
 from halo.data.pipeline.map_cache_key import (
     map_cache_file_name,
     packed_cache_file_name,
@@ -92,6 +94,8 @@ _TRL_PACKERS = {
     "bfd_split": functools.partial(_pack_bfd, on_seq_length_overflow="split"),
     "wrapped": _pack_wrapped_with_document_lengths,
 }
+# The strategies packed in-process over the whole split by :func:`pack_bfd_batches`, by their overflow handling.
+_SPLIT_BFD_OVERFLOW = {"bfd": "truncate", "bfd_split": "split"}
 
 
 def dataset_num_proc_override() -> int | None:
@@ -691,6 +695,28 @@ def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strate
     return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
 
 
+def _pack_split_bfd(
+    documents: Dataset, seq_length: int, overflow: str, cache_file_name: str, load_from_cache_file: bool, **_
+) -> Dataset:
+    """TRL's batched best-fit-decreasing pack of ``documents`` into ``cache_file_name`` (reused when it exists and
+    ``load_from_cache_file``), packed in-process by :func:`pack_bfd_batches`: binning reads only row lengths, so a
+    worker pool would cost more to start than the pack. The file is written beside its name and moved in whole."""
+    if not (load_from_cache_file and os.path.exists(cache_file_name)):
+        positions = None if documents._indices is None else documents._indices.column(0).to_numpy()
+        table = documents.data.table.select(documents.column_names)
+        packed = pack_bfd_batches(table, seq_length, _PACK_BATCH_ROWS, positions, on_seq_length_overflow=overflow)
+        staged = f"{cache_file_name}.tmp-{uuid.uuid4().hex}"
+        try:
+            with ArrowWriter(path=staged) as writer:
+                writer.write_table(packed)
+                writer.finalize()
+            os.replace(staged, cache_file_name)
+        finally:
+            if os.path.exists(staged):
+                os.remove(staged)
+    return Dataset.from_file(cache_file_name)
+
+
 def coordinated_pack(
     dataset: Dataset,
     seq_length: int,
@@ -698,9 +724,10 @@ def coordinated_pack(
     split: str = "train",
     num_proc: int = DATASET_NUM_PROC,
 ) -> Dataset:
-    """COLLECTIVE: TRL's ``pack_dataset`` into a deterministic cache file the other ranks reuse. Workers pack whole
-    batches, so rows match TRL's single-process pack at any worker count. The packed rows carry no ``attention_mask``:
-    the packing collator builds its own and drops it."""
+    """COLLECTIVE: TRL's ``pack_dataset`` into a deterministic cache file the other ranks reuse, its rows TRL's
+    single-process pack's. A best-fit-decreasing strategy packs in-process (:func:`_pack_split_bfd`); ``wrapped``
+    packs whole batches on ``num_proc`` workers. The packed rows carry no ``attention_mask``: the packing collator
+    builds its own and drops it."""
     if strategy not in _TRL_PACKERS:
         raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
     operation_name = f"packing the {split} split"
@@ -708,21 +735,38 @@ def coordinated_pack(
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
-    # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
-    batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
-    num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
-    pack = functools.partial(
-        _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
-    )
-    if _maps_in_workers(num_proc):
-        pack = _PickledOnceCallable(pack, None, cache_file_name)
 
-    def pack_rows(**operation_kwargs) -> Dataset:
+    def require_rows() -> None:
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
-        return batch_starts.with_format("arrow").map(
-            pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
+
+    if strategy in _SPLIT_BFD_OVERFLOW:
+        num_proc = 1
+
+        def pack_rows(**operation_kwargs) -> Dataset:
+            require_rows()
+            return _pack_split_bfd(documents, seq_length, _SPLIT_BFD_OVERFLOW[strategy], **operation_kwargs)
+
+    else:
+        # Workers split the map's input contiguously at any boundary, so its rows are the batches, not the documents.
+        batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
+        num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
+        pack = functools.partial(
+            _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
         )
+        if _maps_in_workers(num_proc):
+            pack = _PickledOnceCallable(pack, None, cache_file_name)
+
+        def pack_rows(**operation_kwargs) -> Dataset:
+            require_rows()
+            return batch_starts.with_format("arrow").map(
+                pack,
+                batched=True,
+                batch_size=1,
+                remove_columns=["batch_start"],
+                desc=operation_name,
+                **operation_kwargs,
+            )
 
     packed = coordinated_dataset_operation(
         pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
