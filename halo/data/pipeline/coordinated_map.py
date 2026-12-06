@@ -67,6 +67,8 @@ _PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].defau
 # The stride a dealt map deals its rows by: at most this many workers each get whole residue classes. Fixed, so no
 # host's worker count enters the cache key.
 _DEAL_STRIDE = 1024
+# Rows per chunk of an index table :func:`_read_through` builds.
+_INDEX_CHUNK_ROWS = 1 << 16
 
 
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -301,31 +303,37 @@ def _with_undecoded_images(dataset: Dataset | DatasetDict) -> Dataset | DatasetD
 
 def _read_through(dataset: Dataset, positions: np.ndarray, transform: str) -> Dataset:
     """``dataset.select(positions)``, its index table built in Arrow and composed with any indices mapping
-    ``dataset`` has: datasets' select walks the positions as Python ints, gigabytes at a hundred million rows."""
-    indices = pa.array(positions, type=pa.uint64())
+    ``dataset`` has: datasets' select walks the positions as Python ints, gigabytes at a hundred million rows. The
+    table is chunked so a worker's contiguous shard of it pickles only its own chunks, not the whole index."""
+    if dataset.list_indexes():
+        raise ValueError(f"Cannot read {transform} through a dataset with attached indexes {dataset.list_indexes()}.")
+    indices = positions.astype(np.uint64)
     if dataset._indices is not None:
-        indices = dataset._indices.column(0).take(indices)
+        indices = dataset._indices.column(0).to_numpy()[positions]
+    # An Arrow slice pickles its parent's whole buffer, so each chunk wraps its own numpy range instead.
+    chunks = [
+        pa.array(indices[start : start + _INDEX_CHUNK_ROWS]) for start in range(0, len(indices), _INDEX_CHUNK_ROWS)
+    ]
     selected = Dataset(
         dataset.data,
         info=dataset.info.copy(),
         split=dataset.split,
-        indices_table=InMemoryTable(pa.table({"indices": indices})),
+        indices_table=InMemoryTable(pa.table({"indices": pa.chunked_array(chunks, type=pa.uint64())})),
         fingerprint=hf_fingerprint.Hasher.hash([dataset._fingerprint, transform]),
     )
-    source_format = dataset.format
     selected.set_format(
-        source_format["type"],
-        columns=source_format["columns"],
-        output_all_columns=source_format["output_all_columns"],
-        **source_format["format_kwargs"],
+        dataset._format_type,
+        columns=dataset._format_columns,
+        output_all_columns=dataset._output_all_columns,
+        **dataset._format_kwargs,
     )
     return selected
 
 
 def _dealing_order(num_rows: int, stride: int) -> np.ndarray:
     """The rows reordered for a multi-worker map: every ``stride``-th row from each start, start by start. datasets
-    gives each worker a contiguous shard of this order, whole residue classes while the workers number at most
-    ``stride``, so each samples the whole split and no stretch of long documents sets the map's wall time."""
+    gives each worker a contiguous shard of this order, a run of about ``stride / workers`` residue classes that each
+    span the split, so no stretch of long documents sets the map's wall time."""
     return np.concatenate([np.arange(start, num_rows, stride) for start in range(stride)])
 
 
@@ -395,7 +403,13 @@ def _cached_map_or_filter(
     json_typed = operation == "map" and pinned is None and has_json_columns(dataset)
     json_pinned = pinned is not None and has_json_leaves(pinned)
     # The cache holds a dealt map's rows in dealt order, so the deal keys it.
-    dealt = deal_rows and isinstance(dataset, Dataset) and not json_typed and _maps_in_workers(num_proc)
+    dealt = (
+        deal_rows
+        and isinstance(dataset, Dataset)
+        and len(dataset) > _DEAL_STRIDE
+        and not json_typed
+        and _maps_in_workers(num_proc)
+    )
     if dealt:
         cache_key_extras = {**(cache_key_extras or {}), "dealt_by": _DEAL_STRIDE}
     cache_file_name = map_cache_file_name(
@@ -495,8 +509,8 @@ def coordinated_filter_valid_rows(
         return coordinated_filter(
             dataset, functools.partial(is_valid_example, filter_field=filter_field), desc=desc, num_proc=num_proc
         )
-    # Every rank judges for itself, in memory, through the joins coordinated_filter makes, so ranks whose splits take
-    # either branch stay in step.
+    # Every rank judges for itself, in memory; run_load_rank_first fills no cache here, it only makes the joins
+    # coordinated_filter makes, so ranks whose splits take either branch stay in step.
     ensure_cache_dir()
     operation_name = f"filter operation ({desc})" if desc else "filter operation"
     kept = run_load_rank_first(functools.partial(_keep_valid_rows, dataset, filter_field), operation_name)

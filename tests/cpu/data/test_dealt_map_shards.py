@@ -2,10 +2,13 @@
 """A multi-worker coordinated map asked to deal its rows (``deal_rows=True``) hands them to the workers in turn, so
 each samples the whole split, and gives the output back in the input's order: the rows a single-process map writes."""
 
+import pickle
+
+import numpy as np
 import pytest
 from datasets import Dataset
 
-from halo.data.pipeline.coordinated_map import _dealing_order, _dealt_positions, coordinated_map
+from halo.data.pipeline.coordinated_map import _dealing_order, _dealt_positions, _read_through, coordinated_map
 
 
 @pytest.fixture(autouse=True)
@@ -18,7 +21,7 @@ def _batch_span(batch):
     return {"span": [max(batch["value"]) - min(batch["value"])] * len(batch["value"])}
 
 
-@pytest.mark.parametrize(("num_rows", "num_proc"), [(103, 4), (40, 8), (5, 4)])
+@pytest.mark.parametrize(("num_rows", "num_proc"), [(3000, 4), (1500, 8), (5, 4)])
 def test_a_dealt_map_keeps_the_input_order(num_rows, num_proc):
     dataset = Dataset.from_dict({"value": list(range(num_rows))})
 
@@ -45,6 +48,14 @@ def test_only_a_dealt_map_spreads_each_worker_over_the_split(deal_rows):
     assert (min(spans) >= 3072) if deal_rows else (max(spans) < 1024)
 
 
+def test_a_dealt_map_keeps_an_unformatted_split_unformatted():
+    dataset = Dataset.from_dict({"value": list(range(3000))})
+    dealt = coordinated_map(
+        dataset, lambda row: {"doubled": row["value"] * 2}, desc="plain", num_proc=4, deal_rows=True
+    )
+    assert dealt._format_columns is None and dealt.format["type"] is None
+
+
 @pytest.mark.parametrize(("num_rows", "stride"), [(0, 4), (3, 4), (10, 4), (4096, 1024), (5000, 1024)])
 def test_the_dealt_positions_invert_the_deal(num_rows, stride):
     order = _dealing_order(num_rows, stride)
@@ -53,7 +64,7 @@ def test_the_dealt_positions_invert_the_deal(num_rows, stride):
 
 
 def test_a_dealt_map_that_changes_the_row_count_raises():
-    dataset = Dataset.from_dict({"value": list(range(16))})
+    dataset = Dataset.from_dict({"value": list(range(3000))})
     with pytest.raises(ValueError, match="one row per input row"):
         coordinated_map(
             dataset,
@@ -71,6 +82,17 @@ def test_a_dealt_map_refuses_row_indices():
         coordinated_map(
             dataset, lambda row, index: {"index": index}, desc="indexed", num_proc=4, with_indices=True, deal_rows=True
         )
+
+
+def test_a_workers_shard_of_a_read_through_pickles_only_its_own_index():
+    """datasets pickles each worker's contiguous shard into its task: the index it carries stays the shard's size."""
+    dataset = Dataset.from_dict({"value": list(range(1_000_000))})
+    view = _read_through(dataset, np.arange(len(dataset))[::-1].copy(), "reversed")
+
+    shard = view.shard(num_shards=100, index=7, contiguous=True)
+
+    assert shard["value"][:2] == [929_999, 929_998]
+    assert len(pickle.dumps(shard._indices)) < 2 * 8 * (1 << 16) + 8 * len(shard)
 
 
 if __name__ == "__main__":

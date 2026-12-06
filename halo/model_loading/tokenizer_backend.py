@@ -28,7 +28,7 @@ _PROBE_TEXTS = (
 )
 # Cap the special-token join probe (a tokenizer can declare hundreds of specials).
 _MAX_SPECIAL_TOKEN_PROBES = 8
-# Shorter than every probe, so the comparison truncates; production paths encode with truncation=True.
+# Shorter than every probe, so the comparison truncates, as chat paths encode with truncation=True.
 _TRUNCATION_PROBE_LENGTH = 4
 
 # Proxies holding a Rust backend: a forked child rebuilds each one's, as fork copies none of the threads it may run.
@@ -132,8 +132,8 @@ def _verify_backend_equivalence(tokenizer: PreTrainedTokenizer, proxy: Gigatoken
                         f"{expected[:10]}... != {actual[:10]}... "
                         f"This tokenizer is not gigatoken-compatible; use tokenizer_backend='hf'."
                     )
-    expected = [tokenizer(text, add_special_tokens=False)["input_ids"] for text in probes]
-    actual = [list(ids) for ids in proxy(probes, add_special_tokens=False)["input_ids"]]
+    expected = [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in probes]
+    actual = [list(ids) for ids in proxy(probes, add_special_tokens=False, truncation=False)["input_ids"]]
     if expected != actual:
         raise ValueError(
             f"gigatoken backend diverges from the HF tokenizer ({tokenizer.name_or_path}) on a batch of the probes, "
