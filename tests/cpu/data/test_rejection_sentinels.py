@@ -5,10 +5,10 @@
 
 import pyarrow as pa
 import pytest
-from datasets import Dataset
+from datasets import Dataset, Features, Json, List
 
 from halo.configs.grpo_online import OnlineGRPOScriptArguments
-from halo.data.pipeline.coordinated_map import coordinated_map_and_filter
+from halo.data.pipeline.coordinated_map import coordinated_filter_valid_rows, coordinated_map_and_filter
 from halo.data.pipeline.rejected_rows import (
     blank_conversation,
     build_rejection_row,
@@ -165,11 +165,25 @@ def test_valid_example_mask_reads_a_batch_gathered_row_by_row(list_type):
     assert valid_example_mask(gathered) == [is_valid_example(row) for row in rows]
 
 
-def test_valid_example_mask_judges_other_columns_row_by_row():
+def test_filter_valid_rows_judges_other_columns_row_by_row():
     """A filter field that is not a list of integers keeps the row predicate's content rules."""
-    rows = [{"prompt": "hello"}, {"prompt": "   "}, {"prompt": None}, {"prompt": "x"}]
-    table = pa.table({"prompt": [row["prompt"] for row in rows]})
-    assert valid_example_mask(table, filter_field="prompt") == [True, False, False, True]
+    dataset = Dataset.from_dict({"prompt": ["hello", "   ", None, "x"]})
+    assert coordinated_filter_valid_rows(dataset, filter_field="prompt")["prompt"] == ["hello", "x"]
+
+
+def test_filter_valid_rows_judges_json_typed_conversations_decoded():
+    """A ``Json`` leaf stores its value as JSON text: a blank conversation's ``""`` content is content-bearing text
+    until decoded, so such a field is judged on the values a row reads."""
+    prompts = [[{"role": "user", "content": "hi"}], blank_conversation()]
+    dataset = Dataset.from_dict({"prompt": prompts}, features=Features({"prompt": List(Json())}))
+
+    assert coordinated_filter_valid_rows(dataset, filter_field="prompt")["prompt"] == prompts[:1]
+
+
+def test_filter_valid_rows_passes_an_empty_split_without_columns():
+    """A map over no rows returns a split without its output columns; it stays empty rather than raising."""
+    empty = Dataset.from_dict({"text": []}).remove_columns("text")
+    assert len(coordinated_filter_valid_rows(empty)) == 0
 
 
 def test_is_valid_example_blank_string_and_conversation_sentinels():

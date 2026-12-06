@@ -39,7 +39,13 @@ from halo.data.pipeline.map_column_types import (
     has_json_leaves,
     merge_retyped_columns,
 )
-from halo.data.pipeline.rejected_rows import dataset_total_size, report_rejected_rows, valid_example_mask
+from halo.data.pipeline.rejected_rows import (
+    dataset_total_size,
+    is_judged_in_arrow,
+    is_valid_example,
+    report_rejected_rows,
+    valid_example_mask,
+)
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
 from halo.hardware import available_cpu_count
@@ -161,6 +167,11 @@ def _require_forked_callable(cache_key: str) -> Callable:
     return wrapper._fn
 
 
+def _forks_workers() -> bool:
+    """Whether ``multiprocess`` starts workers by fork, read without pinning its default context."""
+    return (multiprocess.get_start_method(allow_none=True) or multiprocess.get_all_start_methods()[0]) == "fork"
+
+
 class _PickledOnceCallable:
     """A multi-worker map callable that pickles itself once: ``datasets`` pickles the callable into each task serially,
     about a second each for a captured tokenizer. Under the fork start method nothing is pickled: the pool forks
@@ -178,7 +189,7 @@ class _PickledOnceCallable:
         return self._fn(*args, **kwargs)
 
     def __reduce__(self):
-        if multiprocess.get_start_method() == "fork":
+        if _forks_workers():
             return _require_forked_callable, (self._cache_key,)
         if self._payload is None:
             # The pickler the pool's task queue uses, so a worker rebuilds what a per-task pickle would carry.
@@ -387,10 +398,23 @@ def coordinated_filter_valid_rows(
     dataset: Dataset | DatasetDict,
     filter_field: str = "input_ids",
     desc: str | None = None,
+    num_proc: int = DATASET_NUM_PROC,
 ) -> Dataset | DatasetDict:
-    """COLLECTIVE: :func:`coordinated_filter` dropping the rejection rows (:func:`valid_example_mask`), read as Arrow
-    batches so no row's ids become Python objects; the result keeps the input's format. In-process: the mask costs
-    milliseconds per hundred thousand rows, far less than starting a worker pool."""
+    """COLLECTIVE: :func:`coordinated_filter` dropping the rejection rows (:func:`is_valid_example`), keeping the
+    input's format. A split of integer-list ids is judged in Arrow batches in-process (:func:`valid_example_mask`): no
+    id becomes a Python object, and the mask costs milliseconds per hundred thousand rows, far less than starting a
+    worker pool. Any other split is judged row by row on ``num_proc`` workers, from its decoded values."""
+    if isinstance(dataset, DatasetDict):
+        return DatasetDict(
+            {
+                name: coordinated_filter_valid_rows(split, filter_field, desc, num_proc)
+                for name, split in dataset.items()
+            }
+        )
+    if not is_judged_in_arrow(dataset.data.schema, filter_field):
+        return coordinated_filter(
+            dataset, functools.partial(is_valid_example, filter_field=filter_field), desc=desc, num_proc=num_proc
+        )
     filtered = coordinated_filter(
         dataset.with_format("arrow"),
         functools.partial(valid_example_mask, filter_field=filter_field),
@@ -398,9 +422,7 @@ def coordinated_filter_valid_rows(
         num_proc=1,
         batched=True,
     )
-    if isinstance(dataset, Dataset):
-        return _restore_format(filtered, dataset.format)
-    return DatasetDict({name: _restore_format(filtered[name], split.format) for name, split in dataset.items()})
+    return _restore_format(filtered, dataset.format)
 
 
 def _run_or_record(work: Callable[[], Any], label: str) -> tuple[Any, BaseException | None]:
@@ -558,7 +580,9 @@ def coordinated_map_and_filter(
         **map_kwargs,
     )
 
-    filtered = coordinated_filter_valid_rows(processed, filter_field, desc=f"filtering rejected {filter_field}")
+    filtered = coordinated_filter_valid_rows(
+        processed, filter_field, desc=f"filtering rejected {filter_field}", num_proc=num_proc
+    )
 
     report_rejected_rows(original_size, dataset_total_size(filtered), f"processing (checked via {filter_field})")
     return filtered

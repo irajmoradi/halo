@@ -105,6 +105,15 @@ def _is_integer_list(kind: pa.DataType) -> bool:
     return (pa.types.is_list(kind) or pa.types.is_large_list(kind)) and pa.types.is_integer(kind.value_type)
 
 
+def is_judged_in_arrow(schema: pa.Schema, filter_field: str = "input_ids") -> bool:
+    """Whether :func:`valid_example_mask` can judge rows of ``schema``: ``filter_field`` and any ``attention_mask``
+    hold lists of integers, whose stored values are the values a row predicate reads."""
+    names = schema.names
+    if filter_field not in names or not _is_integer_list(schema.field(filter_field).type):
+        return False
+    return "attention_mask" not in names or _is_integer_list(schema.field("attention_mask").type)
+
+
 def _scan_rows_with_nonzero(lists: pa.ListArray | pa.LargeListArray) -> np.ndarray:
     """Per row of an integer-list array, whether it holds a non-zero value, a null value counting as zero. Reads only
     the span of child values the rows' offsets cover: a batch is a slice of a much longer column."""
@@ -132,15 +141,12 @@ def _rows_with_nonzero(lists: pa.ChunkedArray) -> np.ndarray:
 
 
 def valid_example_mask(batch: pa.Table, filter_field: str = "input_ids") -> list[bool]:
-    """:func:`is_valid_example` over an Arrow batch. A ``filter_field`` of integer lists is judged in Arrow, from list
-    offsets and first values only, so no id becomes a Python object: a non-null, non-empty list, beside an
-    ``attention_mask`` that is absent, null or holds a non-zero value. Any other column type is judged row by row."""
-    ids = batch.column(filter_field)
-    mask = batch.column("attention_mask") if "attention_mask" in batch.column_names else None
-    if not _is_integer_list(ids.type) or (mask is not None and not _is_integer_list(mask.type)):
-        return [is_valid_example(row, filter_field) for row in batch.to_pylist()]
-    keep = pc.fill_null(pc.greater(pc.list_value_length(ids), 0), False).to_numpy()
-    if mask is not None:
+    """:func:`is_valid_example` over an Arrow batch that :func:`is_judged_in_arrow` accepts, from list offsets and
+    first mask values only, so no id becomes a Python object: a non-null, non-empty ``filter_field`` list beside an
+    ``attention_mask`` that is absent, null or holds a non-zero value."""
+    keep = pc.fill_null(pc.greater(pc.list_value_length(batch.column(filter_field)), 0), False).to_numpy()
+    if "attention_mask" in batch.column_names:
+        mask = batch.column("attention_mask")
         keep &= mask.is_null().to_numpy() | _rows_with_nonzero(mask)
     return keep.tolist()
 

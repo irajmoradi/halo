@@ -273,7 +273,9 @@ width of `input_ids` (`int32`).
 
 A map's callable is pickled once per map, not per worker task (`_PickledOnceCallable`,
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
-rows and 50 s as packed text.
+rows and 50 s as packed text. Under the fork start method it is not pickled at all: the workers fork inside the map
+and read it from memory, so none rebuilds a captured tokenizer. Raw text is encoded a batch per tokenizer call, and
+rejection rows of integer-list ids are judged in Arrow, in-process, from list offsets and first mask values.
 
 The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
 packs whole batches and the artifact holds the same rows at any worker count. Packed rows store no

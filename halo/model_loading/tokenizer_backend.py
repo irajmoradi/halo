@@ -4,6 +4,8 @@ encoding through gigatoken's Rust encoder after verifying on a probe set that bo
 from __future__ import annotations
 
 import logging
+import os
+import weakref
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 if TYPE_CHECKING:
@@ -29,12 +31,24 @@ _MAX_SPECIAL_TOKEN_PROBES = 8
 # Shorter than every probe, so the comparison truncates; production paths encode with truncation=True.
 _TRUNCATION_PROBE_LENGTH = 4
 
+# Proxies holding a Rust backend: a forked child rebuilds each one's, as fork copies none of the threads it may run.
+_live_proxies: weakref.WeakSet = weakref.WeakSet()
+
+
+def _drop_backends_in_forked_child() -> None:
+    for proxy in _live_proxies:
+        object.__setattr__(proxy, "_compat", None)
+
+
+os.register_at_fork(after_in_child=_drop_backends_in_forked_child)
+
 
 def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:
     """Unpickle hook: recreate the proxy with the Rust backend dropped (rebuilt lazily)."""
     proxy = GigatokenTokenizerProxy.__new__(GigatokenTokenizerProxy)
     object.__setattr__(proxy, "_wrapped", tokenizer)
     object.__setattr__(proxy, "_compat", None)
+    _live_proxies.add(proxy)
     return proxy
 
 
@@ -51,6 +65,7 @@ class GigatokenTokenizerProxy:
             )
         object.__setattr__(self, "_wrapped", tokenizer)
         object.__setattr__(self, "_compat", gigatoken.Tokenizer(tokenizer).as_hf())
+        _live_proxies.add(self)
 
     def __call__(self, text: Any = None, **kwargs: Any) -> Any:
         if self._compat is None:

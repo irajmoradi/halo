@@ -2,6 +2,7 @@
 """The gigatoken tokenizer backend. Equivalence-probe tests drive a fake backend, so the guard is pinned without the
 optional extra."""
 
+import os
 import pickle
 
 import numpy as np
@@ -208,6 +209,21 @@ def test_a_faithful_backend_is_accepted_without_the_package(monkeypatch):
     tokenizer = load_cached_tokenizer(MODEL_NAME)
     resolved = tb.resolve_tokenizer_backend(tokenizer, "gigatoken")
     assert type(resolved) is tb.GigatokenTokenizerProxy
+
+
+def test_a_forked_child_rebuilds_the_backend(monkeypatch):
+    """A forked map worker reads the proxy from memory; it builds its own Rust backend, as fork copies none of the
+    threads the parent's may run."""
+    monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken())
+    proxy = tb.GigatokenTokenizerProxy(lambda text, **kwargs: {"input_ids": [len(text)]})
+    assert proxy._compat is not None
+
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0 if proxy._compat is None and proxy("abc")["input_ids"] == [3] else 1)
+
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+    assert proxy._compat is not None
 
 
 def test_a_backend_that_diverges_only_under_truncation_is_rejected(monkeypatch):

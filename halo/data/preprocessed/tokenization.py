@@ -114,7 +114,9 @@ def _drop_rejected_rows(
 ) -> Dataset:
     """Refuses a split that lost every row: a config error, and ``cause`` names the ones that apply to ``stage``."""
     original_len = len(tokenized)
-    tokenized = coordinated_filter_valid_rows(tokenized, desc=f"filtering {split_name}")
+    tokenized = coordinated_filter_valid_rows(
+        tokenized, desc=f"filtering {split_name}", num_proc=resolve_map_num_proc(config.num_proc)
+    )
     filtered_len = len(tokenized)
 
     if original_len > 0 and filtered_len == 0:
@@ -150,7 +152,7 @@ def _reject_fully_masked_labels(tokenized: Dataset, split_name: str) -> None:
 def _row_processor(
     config: PreprocessingConfig, tokenizer: PreTrainedTokenizer, eos_token_ids: frozenset[int] | None
 ) -> Callable:
-    """Batched for raw text, per row for chat. A packed raw-text artifact leaves the overflow to the strategy."""
+    """A packed raw-text artifact leaves the overflow to the strategy."""
     if config.mode == "text":
         return build_text_batch_processor(
             tokenizer=tokenizer,
@@ -233,7 +235,6 @@ def tokenize_dataset(
         num_proc=resolve_map_num_proc(config.num_proc),
         # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
         remove_columns=list(dataset.column_names),
-        # The raw-text map tokenizes a whole batch per tokenizer call.
         batched=config.mode == "text",
     )
     tokenized = _drop_rejected_rows(
