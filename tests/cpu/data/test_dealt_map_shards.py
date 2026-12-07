@@ -4,6 +4,7 @@ each samples the whole split, and gives the output back in the input's order: th
 
 import os
 import pickle
+import signal
 import time
 
 import multiprocess
@@ -86,21 +87,31 @@ def _double(row):
     return {"doubled": row["value"] * 2}
 
 
-def _refuse_to_fork():
-    raise AssertionError("the map forked")
+def _refuse(*args, **kwargs):
+    raise AssertionError("the map forked or started datasets' worker pool")
 
 
 def _fail_or_stall(batch):
     if 0 in batch["value"]:
-        raise KeyError("row 0 refused")
+        raise KeyError("row 0 refused" + "!" * 200_000)  # more than a pipe holds
     time.sleep(60)
     return batch
+
+
+def _killed_at_row_zero(row):
+    if row["value"] == 0:
+        os.kill(os.getpid(), signal.SIGKILL)
+    return row
+
+
+def _process_state(row):
+    return {"group": os.getpgid(0), "sigterm_default": signal.getsignal(signal.SIGTERM) == signal.SIG_DFL}
 
 
 def test_a_forked_dealt_map_loads_the_shards_another_worker_count_cached(monkeypatch):
     dataset = Dataset.from_dict({"value": list(range(3000))})
     coordinated_map(dataset, _double, desc="cached", num_proc=4, deal_rows=True)
-    monkeypatch.setattr(os, "fork", _refuse_to_fork)
+    monkeypatch.setattr(os, "fork", _refuse)
 
     dealt = coordinated_map(dataset, _double, desc="cached", num_proc=2, deal_rows=True)
 
@@ -113,6 +124,24 @@ def test_a_forked_dealt_map_raises_a_failed_shards_error_without_waiting_for_the
     with pytest.raises(KeyError, match="row 0 refused"):
         coordinated_map(dataset, _fail_or_stall, desc="failing", num_proc=4, batched=True, deal_rows=True)
     assert time.monotonic() - start < 30
+
+
+def test_a_forked_dealt_map_raises_a_killed_shard_without_mapping_it_again(monkeypatch):
+    monkeypatch.setattr(multiprocess, "Pool", _refuse)
+    dataset = Dataset.from_dict({"value": list(range(3000))})
+    with pytest.raises(RuntimeError, match="wait status"):
+        coordinated_map(dataset, _killed_at_row_zero, desc="killed", num_proc=4, deal_rows=True)
+
+
+def test_a_forked_dealt_maps_processes_share_the_callers_group_not_its_signal_handlers():
+    """So a kill of the caller's process group reaches them, and no handler of the caller's unwinds its stack."""
+    held = signal.signal(signal.SIGTERM, lambda signum, frame: None)
+    try:
+        dataset = Dataset.from_dict({"value": list(range(3000))})
+        mapped = coordinated_map(dataset, _process_state, desc="state", num_proc=4, deal_rows=True)
+    finally:
+        signal.signal(signal.SIGTERM, held)
+    assert set(mapped["group"]) == {os.getpgid(0)} and all(mapped["sigterm_default"])
 
 
 def test_a_forked_dealt_map_leaves_tokenizers_parallelism_as_it_was(monkeypatch):

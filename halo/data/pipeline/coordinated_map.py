@@ -3,6 +3,7 @@ deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` 
 
 import contextlib
 import copy
+import ctypes
 import dataclasses
 import functools
 import glob
@@ -16,10 +17,11 @@ import types
 import uuid
 import weakref
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NoReturn
 
 import datasets
 import multiprocess
+import multiprocess.connection
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -76,6 +78,11 @@ _SHARD_SUFFIX = inspect.signature(Dataset.map).parameters["suffix_template"].def
 _DEAL_STRIDE = 1024
 # Rows per chunk of an index table :func:`_read_through` builds.
 _INDEX_CHUNK_ROWS = 1 << 16
+# Signals a fork-tree process takes the default action on, so no handler of its parent's runs in it.
+_TREE_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+# <linux/prctl.h>: a fork-tree process dies with the one that forked it.
+_PR_SET_PDEATHSIG = 1
+_LIBC = ctypes.CDLL(None, use_errno=True)
 
 
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -350,10 +357,58 @@ def _dealt_positions(num_rows: int, stride: int) -> np.ndarray:
     return starts[rows % stride] + rows // stride
 
 
+def _run_fork_tree(
+    dataset: Dataset,
+    fn: Callable,
+    op_kwargs: dict,
+    num_proc: int,
+    cache_file_name: str,
+    reports: list[int],
+    parent: int,
+) -> NoReturn:
+    """A process of :func:`_shards_mapped_in_fork_tree`'s tree; never returns. It forks half the shards it holds to a
+    child, which does the same, then maps its own shard and pickles a failure to its rank's report pipe, closing that
+    pipe once the shard is done. Each process dies with the one that forked it."""
+    code, children = 1, []
+    try:
+        for signum in _TREE_SIGNALS:
+            signal.signal(signum, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, _TREE_SIGNALS)
+        datasets.disable_progress_bars()
+        rank, count = 0, num_proc
+        while True:
+            if _LIBC.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL) != 0 or os.getppid() != parent:
+                return  # its parent is already gone, or it cannot die with it
+            if count == 1:
+                break
+            forker, child = os.getpid(), os.fork()
+            if child == 0:
+                rank, count, children, parent = rank + count - count // 2, count // 2, [], forker
+            else:
+                children.append(child)
+                count -= count // 2
+        for fd in reports[:rank] + reports[rank + 1 :]:
+            os.close(fd)
+        with open(reports[rank], "wb") as report:
+            try:
+                suffix = op_kwargs.get("suffix_template", _SHARD_SUFFIX).format(rank=rank, num_proc=num_proc)
+                prefix, extension = os.path.splitext(cache_file_name)
+                shard = dataset.shard(num_shards=num_proc, index=rank, contiguous=True)
+                shard.map(fn, **op_kwargs, cache_file_name=prefix + suffix + extension)
+                code = 0
+            except BaseException as error:
+                traceback.print_exc()
+                report.write(ForkingPickler.dumps(error))
+        for child in children:
+            code |= os.waitpid(child, 0)[1] != 0
+    finally:
+        os._exit(code)
+
+
 @contextlib.contextmanager
 def _shards_mapped_in_fork_tree(dataset: Dataset, fn: Callable, op_kwargs: dict, num_proc: int, cache_file_name: str):
     """Maps each of the ``num_proc`` contiguous shards datasets' multi-worker map would, in a forked process of its
-    own, into the cache file that map then loads; enters once every shard is mapped, reaps the processes on exit.
+    own, into the cache file that map then loads; enters once every shard is mapped and its process reaped.
     datasets forks its workers one by one and starts a manager process before handing out a shard, most of a second
     on a slow fork: each process here forks half the shards it holds to a child before mapping its own, so the forks
     run log2-deep. Raises a failed shard's error once the tree is killed. Forks nothing while a shard set of any worker
@@ -364,55 +419,45 @@ def _shards_mapped_in_fork_tree(dataset: Dataset, fn: Callable, op_kwargs: dict,
         if glob.glob(f"{glob.escape(prefix)}*{extension}"):
             yield
             return
-        read_end, write_end = os.pipe()
-        root = os.fork()
-        if root == 0:
-            children, failed = [], True
-            try:
-                os.setpgid(0, 0)
-                os.close(read_end)
-                datasets.disable_progress_bars()
-                rank, count = 0, num_proc
-                while count > 1:
-                    child = os.fork()
-                    if child == 0:
-                        rank, count, children = rank + count - count // 2, count // 2, []
-                    else:
-                        children.append(child)
-                        count -= count // 2
-                suffix = op_kwargs.get("suffix_template", _SHARD_SUFFIX).format(rank=rank, num_proc=num_proc)
-                shard = dataset.shard(num_shards=num_proc, index=rank, contiguous=True)
-                shard.map(fn, **op_kwargs, cache_file_name=prefix + suffix + extension)
-                failed = False
-            except BaseException as error:
-                traceback.print_exc()
-                os.write(write_end, ForkingPickler.dumps(error))
-            finally:
-                os.close(write_end)  # the parent reads end of file once every process has closed its copy
-                for child in children:
-                    failed |= os.waitpid(child, 0)[1] != 0
-                os._exit(int(failed))
-        os.close(write_end)
+        reads, writes, root = [], [], None
         try:
-            os.setpgid(root, root)  # as the root does, so the tree is one group to kill whichever runs first
-            if report := os.read(read_end, 1 << 16):  # a failed shard's error: the rest of the tree stops
-                os.killpg(root, signal.SIGKILL)
-                while chunk := os.read(read_end, 1 << 16):
-                    report += chunk
-                raise ForkingPickler.loads(report)
-            yield
+            for _ in range(num_proc):  # one per shard, so no two failures' reports interleave
+                read, write = os.pipe()
+                reads.append(read)
+                writes.append(write)
+            parent = os.getpid()
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, _TREE_SIGNALS)  # until the child drops their handlers
+            try:
+                root = os.fork()
+                if root == 0:
+                    _run_fork_tree(dataset, fn, op_kwargs, num_proc, cache_file_name, writes, parent)
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            while writes:
+                os.close(writes.pop())
+            pending = list(reads)
+            while pending:
+                ready = multiprocess.connection.wait(pending)[0]
+                pending.remove(ready)
+                if report := b"".join(iter(functools.partial(os.read, ready, 1 << 16), b"")):
+                    raise ForkingPickler.loads(report)
+            status, root = os.waitpid(root, 0)[1], None
         except BaseException:
-            os.killpg(root, signal.SIGKILL)
+            if root:
+                os.kill(root, signal.SIGKILL)  # its descendants die with it
             raise
         finally:
-            os.close(read_end)
-            status = os.waitpid(root, 0)[1]
+            for fd in reads + writes:
+                os.close(fd)
+            if root:
+                os.waitpid(root, 0)
         if status:
             raise RuntimeError(
                 f"A process mapping a shard into {cache_file_name} ended with wait status {status} and reported no "
                 f"error (any traceback is above): a kill signal is most often the out-of-memory killer. Map with "
                 f"fewer workers (num_proc)."
             )
+        yield
 
 
 def _dealt_map_work(
