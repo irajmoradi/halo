@@ -84,6 +84,22 @@ def _template_sig(chat_template: Any) -> str | None:
     return None
 
 
+def _backend_state_sig(serialized: str) -> str:
+    """md5 of a fast backend's serialized state without the per-call keys. ``tokenizers`` writes them in the head
+    before ``added_tokens``, so only that head is parsed and the multi-megabyte rest, its maps written ordered by id,
+    is hashed as written; a state laid out otherwise is parsed whole."""
+    head, separator, body = serialized.partition(',"added_tokens":')
+    try:
+        state = json.loads(head + "}")
+    except ValueError:
+        state = {}
+    if not separator or not state.keys() >= set(_MUTABLE_BACKEND_STATE_KEYS):
+        state, separator, body = json.loads(serialized), "", ""
+    for key in _MUTABLE_BACKEND_STATE_KEYS:
+        state.pop(key, None)
+    return hashlib.md5(f"{json.dumps(state, sort_keys=True)}{separator}{body}".encode()).hexdigest()[:16]
+
+
 def _tokenizer_content_sig(val: Any) -> str | None:
     """Content hash of what a tokenizer does to text: its fast backend's state minus the per-call keys, else its
     vocab. ``None`` when neither is readable, warned once per type when reading raised: the ``name_or_path``
@@ -91,10 +107,7 @@ def _tokenizer_content_sig(val: Any) -> str | None:
     try:
         backend = getattr(val, "backend_tokenizer", None)
         if backend is not None:
-            state = json.loads(backend.to_str())
-            for key in _MUTABLE_BACKEND_STATE_KEYS:
-                state.pop(key, None)
-            return hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
+            return _backend_state_sig(backend.to_str())
         get_vocab = getattr(val, "get_vocab", None)
         if callable(get_vocab):
             return hashlib.md5(json.dumps(sorted(get_vocab().items())).encode()).hexdigest()[:16]
