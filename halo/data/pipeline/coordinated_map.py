@@ -66,6 +66,8 @@ _forked_callables: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
 _PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
+# How datasets' multi-worker map names each shard's cache file after its own.
+_SHARD_SUFFIX = inspect.signature(Dataset.map).parameters["suffix_template"].default
 # The stride a dealt map deals its rows by: at most this many workers each get whole residue classes. Fixed, so no
 # host's worker count enters the cache key.
 _DEAL_STRIDE = 1024
@@ -345,16 +347,65 @@ def _dealt_positions(num_rows: int, stride: int) -> np.ndarray:
     return starts[rows % stride] + rows // stride
 
 
+@contextlib.contextmanager
+def _shards_mapped_in_fork_tree(dataset: Dataset, fn: Callable, op_kwargs: dict, num_proc: int, cache_file_name: str):
+    """Maps each of the ``num_proc`` contiguous shards datasets' multi-worker map would, in a forked process of its
+    own, into the cache file that map then loads; enters once every shard is mapped, reaps the processes on exit.
+    datasets forks its workers one by one and starts a manager process before handing out a shard, most of a second
+    on a slow fork: each process here forks half the shards it holds to a child before mapping its own, so the forks
+    run log2-deep. A shard whose map fails stays unwritten, for datasets' map to map again and raise from."""
+    prefix, extension = os.path.splitext(cache_file_name)
+    read_end, write_end = os.pipe()
+    root = os.fork()
+    if root == 0:
+        children = []
+        try:
+            os.close(read_end)
+            os.environ["TOKENIZERS_PARALLELISM"] = "false"
+            datasets.disable_progress_bars()
+            rank, count = 0, num_proc
+            while count > 1:
+                child = os.fork()
+                if child == 0:
+                    rank, count, children = rank + count - count // 2, count // 2, []
+                else:
+                    children.append(child)
+                    count -= count // 2
+            suffix = op_kwargs.get("suffix_template", _SHARD_SUFFIX).format(rank=rank, num_proc=num_proc)
+            if not os.path.exists(prefix + suffix + extension):
+                shard = dataset.shard(num_shards=num_proc, index=rank, contiguous=True)
+                shard.map(fn, **op_kwargs, cache_file_name=prefix + suffix + extension)
+        finally:
+            os.close(write_end)  # the parent reads end of file once every process has closed its copy
+            for child in children:
+                os.waitpid(child, 0)
+            os._exit(0)
+    os.close(write_end)
+    try:
+        os.read(read_end, 1)
+        yield
+    finally:
+        os.close(read_end)
+        os.waitpid(root, 0)
+
+
 def _dealt_map_work(
     dataset: Dataset, fn: Callable, desc: str | None, op_kwargs: dict, operation_name: str
 ) -> Callable[..., Dataset]:
     """datasets' map of ``fn`` over ``dataset``'s rows dealt by :data:`_DEAL_STRIDE`, as
     :func:`coordinated_dataset_operation` work: its output reads back in the input's order through an indices mapping.
-    Raises when the map does not write one row per input row, as no order could be given back."""
+    Under the fork start method the shards map in :func:`_shards_mapped_in_fork_tree` first. Raises when the map does
+    not write one row per input row, as no order could be given back."""
 
     def run(**kwargs) -> Dataset:
-        order = _dealing_order(len(dataset), _DEAL_STRIDE)
-        mapped = _read_through(dataset, order, f"dealt by {_DEAL_STRIDE}").map(fn, desc=desc, **op_kwargs, **kwargs)
+        dealt = _read_through(dataset, _dealing_order(len(dataset), _DEAL_STRIDE), f"dealt by {_DEAL_STRIDE}")
+        forked = _forks_workers() and _maps_in_workers(kwargs["num_proc"]) and not op_kwargs.get("with_rank")
+        with (
+            _shards_mapped_in_fork_tree(dealt, fn, op_kwargs, kwargs["num_proc"], kwargs["cache_file_name"])
+            if forked
+            else contextlib.nullcontext()
+        ):
+            mapped = dealt.map(fn, desc=desc, **op_kwargs, **kwargs)
         if len(mapped) != len(dataset):
             raise ValueError(
                 f"{operation_name} deals its rows (deal_rows=True) and wrote {len(mapped)} rows for {len(dataset)}: "

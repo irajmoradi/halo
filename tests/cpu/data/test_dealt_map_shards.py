@@ -4,6 +4,7 @@ each samples the whole split, and gives the output back in the input's order: th
 
 import pickle
 
+import multiprocess
 import numpy as np
 import pytest
 from datasets import Dataset
@@ -61,6 +62,22 @@ def test_the_dealt_positions_invert_the_deal(num_rows, stride):
     order = _dealing_order(num_rows, stride)
     assert sorted(order.tolist()) == list(range(num_rows))
     assert order[_dealt_positions(num_rows, stride)].tolist() == list(range(num_rows))
+
+
+def test_a_forked_dealt_map_writes_its_shards_without_datasets_worker_pool(monkeypatch):
+    """Under the fork start method each shard maps in a process of the fork tree; datasets only loads the shards."""
+
+    def no_pool(*args, **kwargs):
+        raise AssertionError("datasets started its worker pool")
+
+    monkeypatch.setattr(multiprocess, "Pool", no_pool)
+    dataset = Dataset.from_dict({"value": list(range(3000))})
+
+    dealt = coordinated_map(
+        dataset, lambda row: {"doubled": row["value"] * 2}, desc="forked", num_proc=4, deal_rows=True
+    )
+
+    assert dealt["doubled"] == [value * 2 for value in range(3000)]
 
 
 def test_a_dealt_map_that_changes_the_row_count_raises():
