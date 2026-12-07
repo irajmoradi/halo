@@ -11,23 +11,8 @@ _FIRST_PIECE_CHARS_PER_TOKEN = 4
 _PIECE_MARGIN = 1.1
 # Line ends and line openers the pre-tokenizer must split between, each pair checked once per tokenizer.
 _LINE_ENDS = (
-    "w",
-    "w ",
-    "w  ",
-    "W.",
-    "w-",
-    "w)",
-    'w"',
-    "w'",
-    "w\t",
-    "w\r",
-    "w\n",
-    " ",
-    " \t",
-    "1",
-    "1.",
-    "\u4e2d",
-    "!?",
+    *("w", "w ", "w  ", "W.", "w-", "w)", 'w"', "w'", "w\t", "w\r", "w\n"),
+    *(" ", " \t", "1", "1.", "\u4e2d", "!?"),
 )
 # Every ASCII punctuation mark but ``/``, which a cut never precedes, and a member of each letter, mark and number class.
 _LINE_OPENERS = (
@@ -106,13 +91,12 @@ def encode_line_prefixes(tokenizer: PreTrainedTokenizer, texts: list[str], neede
     ids: list[list[int]] = [[] for _ in texts]
     ends = [0] * len(texts)
     pending = list(range(len(texts)))
-    first = True
     while pending:
         pieces = []
         for i in pending:
             text, start = texts[i], ends[i]
             missing = needed_tokens - len(ids[i])
-            per_token = _FIRST_PIECE_CHARS_PER_TOKEN if first else _PIECE_MARGIN * start / len(ids[i])
+            per_token = _PIECE_MARGIN * start / len(ids[i]) if start else _FIRST_PIECE_CHARS_PER_TOKEN
             ends[i] = _line_start_at_or_after(text, start + int(missing * per_token) + 1)
             pieces.append(text[start : ends[i]])
         for i, piece_ids in zip(
@@ -120,5 +104,4 @@ def encode_line_prefixes(tokenizer: PreTrainedTokenizer, texts: list[str], neede
         ):
             ids[i].extend(piece_ids)
         pending = [i for i in pending if len(ids[i]) < needed_tokens and ends[i] < len(texts[i])]
-        first = False
     return ids

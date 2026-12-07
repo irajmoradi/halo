@@ -692,13 +692,11 @@ def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strate
     return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
 
 
-def _pack_bfd_in_process(
-    documents: Dataset, seq_length: int, overflow: str, cache_file_name: str, load_from_cache_file: bool
-) -> Dataset:
-    """TRL's batched best-fit-decreasing pack of ``documents`` into ``cache_file_name`` (reused when it exists and
-    ``load_from_cache_file``), packed in-process by :func:`iter_packed_bfd`: binning reads only row lengths, so a
-    worker pool would cost more to start than the pack. The file is written beside its name and moved in whole."""
-    if not (load_from_cache_file and os.path.exists(cache_file_name)):
+def _pack_bfd_in_process(documents: Dataset, seq_length: int, overflow: str, cache_file_name: str) -> Dataset:
+    """TRL's batched best-fit-decreasing pack of ``documents`` into ``cache_file_name`` (reused when it exists), packed
+    in-process by :func:`iter_packed_bfd`: binning reads only row lengths, so a worker pool would cost more to start
+    than the pack. The file is written beside its name and moved in whole."""
+    if not os.path.exists(cache_file_name):
         positions = None if documents._indices is None else documents._indices.column(0).to_numpy()
         groups = iter_packed_bfd(
             documents.data.table, seq_length, _PACK_BATCH_ROWS, positions, on_seq_length_overflow=overflow
@@ -735,44 +733,24 @@ def coordinated_pack(
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
+    # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
+    batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
+    num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
+    pack = functools.partial(
+        _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
+    )
+    if _maps_in_workers(num_proc):
+        pack = _PickledOnceCallable(pack, None, cache_file_name)
 
-    def reject_empty_split() -> None:
+    def pack_rows(**operation_kwargs) -> Dataset:
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
-
-    if strategy in BFD_OVERFLOW_BY_STRATEGY:
-        num_proc = 1
-
-        def pack_rows(**operation_kwargs) -> Dataset:
-            reject_empty_split()
-            return _pack_bfd_in_process(
-                documents,
-                seq_length,
-                BFD_OVERFLOW_BY_STRATEGY[strategy],
-                operation_kwargs["cache_file_name"],
-                operation_kwargs["load_from_cache_file"],
-            )
-
-    else:
-        # Workers split the map's input contiguously at any boundary, so its rows are the batches, not the documents.
-        batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
-        num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
-        pack = functools.partial(
-            _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
+        if strategy in BFD_OVERFLOW_BY_STRATEGY:
+            overflow = BFD_OVERFLOW_BY_STRATEGY[strategy]
+            return _pack_bfd_in_process(documents, seq_length, overflow, operation_kwargs["cache_file_name"])
+        return batch_starts.with_format("arrow").map(
+            pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
         )
-        if _maps_in_workers(num_proc):
-            pack = _PickledOnceCallable(pack, None, cache_file_name)
-
-        def pack_rows(**operation_kwargs) -> Dataset:
-            reject_empty_split()
-            return batch_starts.with_format("arrow").map(
-                pack,
-                batched=True,
-                batch_size=1,
-                remove_columns=["batch_start"],
-                desc=operation_name,
-                **operation_kwargs,
-            )
 
     packed = coordinated_dataset_operation(
         pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name

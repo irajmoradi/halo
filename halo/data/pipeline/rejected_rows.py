@@ -114,28 +114,16 @@ def is_judged_in_arrow(schema: pa.Schema, filter_field: str = "input_ids") -> bo
     return "attention_mask" not in names or _is_integer_list(schema.field("attention_mask").type)
 
 
-def _scan_rows_with_nonzero(lists: pa.ListArray | pa.LargeListArray) -> np.ndarray:
-    """Per row of an integer-list array, whether it holds a non-zero value, a null value counting as zero. Reads only
-    the span of child values the rows' offsets cover, as an array may be a slice of a longer column."""
-    offsets = lists.offsets.to_numpy()
-    values = lists.values.slice(offsets[0], offsets[-1] - offsets[0])
-    nonzero = pc.fill_null(pc.not_equal(values, 0), False).to_numpy(zero_copy_only=False)
-    seen = np.concatenate(([0], np.cumsum(nonzero)))
-    offsets = offsets - offsets[0]
-    return seen[offsets[1:]] > seen[offsets[:-1]]
-
-
 def _rows_with_nonzero(lists: pa.ChunkedArray) -> np.ndarray:
-    """:func:`_scan_rows_with_nonzero`, settled by each row's first value where it is non-zero: only a row opening
-    with a zero or null (a rejection row, a left-padded one) is scanned, so a mask of ones costs one read per row. Runs
+    """Per row of an integer-list column, whether it holds a non-zero value, a null counting as zero, settled by its
+    first value where that is non-zero: only a row opening with a zero or null (a rejection row) is read whole. Runs
     on the chunks as they are, as concatenating them would copy, and page in, every value of the column."""
     lengths = pc.fill_null(pc.list_value_length(lists), 0).to_numpy()
     keep = np.zeros(len(lengths), dtype=bool)
     first = pc.list_flatten(pc.list_slice(lists, 0, 1))
     keep[lengths > 0] = pc.fill_null(pc.not_equal(first, 0), False).to_numpy()
     undecided = np.flatnonzero((lengths > 0) & ~keep)
-    if len(undecided):
-        keep[undecided] = _scan_rows_with_nonzero(lists.take(pa.array(undecided)).combine_chunks())
+    keep[undecided] = [any(row) for row in lists.take(pa.array(undecided)).to_pylist()]
     return keep
 
 

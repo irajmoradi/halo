@@ -71,8 +71,6 @@ def _row_values(column: pa.ChunkedArray) -> tuple[list[pa.Array], np.ndarray, np
         chunk_of_row.append(np.full(len(chunk), len(values)))
         first_value.append(chunk.offsets.to_numpy()[:-1].astype(np.int64))
         values.append(chunk.values)
-    if not values:
-        return values, np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
     return values, np.concatenate(chunk_of_row), np.concatenate(first_value)
 
 

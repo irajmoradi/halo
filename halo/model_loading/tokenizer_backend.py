@@ -28,7 +28,7 @@ _PROBE_TEXTS = (
 )
 # Cap the special-token join probe (a tokenizer can declare hundreds of specials).
 _MAX_SPECIAL_TOKEN_PROBES = 8
-# Shorter than every probe, so the comparison truncates, as chat paths encode with truncation=True.
+# Shorter than every probe, so the comparison truncates; production paths encode with truncation=True.
 _TRUNCATION_PROBE_LENGTH = 4
 
 # Proxies holding a Rust backend: a forked child rebuilds each one's, as fork copies none of the threads it may run.
@@ -116,8 +116,7 @@ def _equivalence_probes(tokenizer: PreTrainedTokenizer) -> list[str]:
 
 
 def _verify_backend_equivalence(tokenizer: PreTrainedTokenizer, proxy: GigatokenTokenizerProxy) -> None:
-    """Raise if the proxy and the HF tokenizer disagree on any probe's token IDs, untruncated or truncated, or on the
-    probes encoded as one batch, as raw-text tokenization calls it."""
+    """Raise if the proxy and the HF tokenizer disagree on any probe's token IDs, untruncated, truncated or batched."""
     probes = _equivalence_probes(tokenizer)
     for text in probes:
         for add_special_tokens in (False, True):
