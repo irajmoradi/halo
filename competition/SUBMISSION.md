@@ -61,7 +61,7 @@ Rows per second over the row's pinned 100,000-document FineWeb-Edu sample, 16 ma
 at `base_commit` and 6,437.9 with the change, 2.016x, outside the noise margin of 9.8%. Both sides ran in one Modal
 CPU container, 3 interleaved repeats each after a warm-up launch, and every check passed (inputs, batch_digests,
 cold_launches, whole_launch). The row has no seed. This is the median of five runs of the submitted code in five
-fresh containers (1.970x, 2.010x, 2.016x, 2.050x, 2.342x), not the best of them.
+fresh containers (1.970x, 2.010x, 2.016x, 2.050x, 2.341x), not the best of them.
 
 - whole sample: 3,192.8 at the base, 6,437.9 with the change, in rows/s
 
