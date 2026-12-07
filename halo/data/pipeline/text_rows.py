@@ -188,8 +188,9 @@ def build_text_batch_processor(
     """Batched map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the
     typed rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy
     (``bfd_split`` keeps it, ``bfd`` drops it); ``read_tokens``, for a consumer that reads only each row's first tokens
-    (``bfd``), lets a longer document stop at a line start past them where the tokenizer allows. Returns the int32 ids
-    and int8 mask ``datasets`` stores, as an Arrow table that replaces the batch: a map removes every input column."""
+    (``bfd``), lets a longer document stop at a line start past them where the tokenizer allows, reading the same ids.
+    Returns the int32 ids and int8 mask ``datasets`` stores, as an Arrow table that replaces the batch: a map removes
+    every input column."""
     eos_id = tokenizer.eos_token_id
     add_eos = append_eos and eos_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
@@ -199,7 +200,7 @@ def build_text_batch_processor(
     needed = cap if cap is not None else read_tokens
     by_lines = needed is not None and supports_line_prefix_encoding(tokenizer)
     if needed is not None and not by_lines:
-        logger.info("The tokenizer encodes whole documents: its pre-tokenizer does not split at every line start.")
+        logger.info("The tokenizer encodes whole documents: supports_line_prefix_encoding refuses it.")
     eos = [eos_id] if add_eos else []
 
     def process_batch(batch: dict[str, list]) -> pa.Table:
