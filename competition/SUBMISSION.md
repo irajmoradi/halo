@@ -15,7 +15,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Six changes in `halo/data/pipeline/` speed up the packed raw-text bake of `prepare_dataset.py`. The baked rows stay
+Seven changes in `halo/data/pipeline/` speed up the packed raw-text bake of `prepare_dataset.py`. The baked rows stay
 bit-identical, both `input_ids` and `seq_lengths`.
 
 1. Raw text is encoded a batch per tokenizer call (`build_text_batch_processor`). Before, each document had its own
@@ -38,21 +38,29 @@ bit-identical, both `input_ids` and `seq_lengths`.
    bisect over the distinct free spaces picks exactly the bin TRL's segment tree picks, batch by batch as TRL's map
    packs. The packed rows are sliced from their own chunks and written in groups of about 2^26 tokens, so memory
    stays bounded and no offset overflows.
+7. A bake whose packer truncates (`bfd`) encodes each document only up to the first line start past `max_length`
+   tokens (`halo/data/pipeline/line_prefix.py`). On the sample, 12.85% of the tokens the base encoded were past that
+   cut and were dropped. The document is encoded in pieces that end where a line starts after a newline and opens
+   with neither whitespace nor `/`. Byte-level BPE regex splits such as Mistral's always split there, so the pieces'
+   ids are an exact prefix of the whole document's. A gate checks that split on the tokenizer's own pre-tokenizer
+   over a grid of line ends and openers, and refuses normalizers, BPE dropout and added tokens that strip whitespace
+   or hold a newline. The tokenize stage on its own, which the tokenization row measures, still encodes whole
+   documents.
 
 ## Result
 
-Rows per second over the row's pinned 100,000-document FineWeb-Edu sample, 16 map workers on 16 pinned CPUs: 3,320.8
-at `base_commit` and 5,718.2 with the change, 1.722x, outside the noise margin of 10.0%. Both sides ran in one Modal
+Rows per second over the row's pinned 100,000-document FineWeb-Edu sample, 16 map workers on 16 pinned CPUs: 3,191.1
+at `base_commit` and 6,058.0 with the change, 1.898x, outside the noise margin of 6.9%. Both sides ran in one Modal
 CPU container, 3 interleaved repeats each after a warm-up launch, and every check passed (inputs, batch_digests,
 cold_launches, whole_launch). The row has no seed. This is the median of three runs of the submitted code in three
-fresh containers (1.704x, 1.722x, 1.754x), not the best of them.
+fresh containers (1.699x, 1.898x, 1.948x), not the best of them.
 
-- whole sample: 3,320.8 at the base, 5,718.2 with the change, in rows/s
+- whole sample: 3,191.1 at the base, 6,058.0 with the change, in rows/s
 
-The same code on `mistral-small-4-tokenization-cpu16` went from 3,702,851.2 to 6,189,828.8 text-tokens/s (1.672x),
-again the median of three containers (1.603x, 1.672x, 1.698x). The tokenization rows of the other models, one run
-each: gpt-oss-20b 1.432x, gemma4-26b-a4b 2.123x, nemotron-3.5-lightning 1.553x, inkling2-small 1.623x, qwen3-4b
-1.720x.
+The same code on `mistral-small-4-tokenization-cpu16` went from 4,472,179.0 to 7,004,785.5 text-tokens/s (1.566x),
+again the median of three containers (1.560x, 1.566x, 1.661x). The other models' data-processing rows, one run each:
+nemotron-3.5-lightning 1.905x, gemma4-26b-a4b 1.893x, muse-glimmer-30b 1.868x, qwen3-4b 1.773x, gpt-oss-20b 1.682x,
+inkling2-small 1.492x.
 
 ## How to reproduce
 
@@ -61,7 +69,7 @@ python scripts/benchmarks/reference/compare.py measure mistral-small-4-data-proc
 ```
 
 No GPU. Measured on Modal CPU containers (24 vCPU, 32 GB) in the competition image, with 16 CPUs pinned by the kit.
-The median launch took 39.3 s with the change and 52.1 s at `base_commit`. The full comparison is
+The median launch took 43.0 s with the change and 61.3 s at `base_commit`. The full comparison is
 `compare.py run mistral-small-4-data-processing-cpu16 --base <base_commit>`.
 
 ## What it builds on
@@ -75,6 +83,8 @@ Nothing.
 - Dealing is opt-in and used by `tokenize_dataset` only. A `DatasetDict`, a Json-typed input, a split of 1,024 rows or
   fewer and a single-process map are mapped undealt. The read-back index holds 8 bytes per row in memory.
 - In-process packing covers `bfd` and `bfd_split`; `wrapped` packing keeps its worker pool.
+- Line-prefix encoding needs a byte-level BPE whose pre-tokenizer passes the gate; other tokenizers encode whole
+  documents as before.
 - Under the spawn start method, workers still receive the pickled callable, once per map.
 - Measured on Modal CPU containers only, not on the judges' node. A profile of the base put about 85% of a map
   worker's time in the Rust encode itself, which none of these changes touches.
