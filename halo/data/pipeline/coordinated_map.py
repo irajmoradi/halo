@@ -33,6 +33,7 @@ from datasets.table import InMemoryTable
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_wrapped
 
+from halo.checkpoint.atomic import staged_file
 from halo.data.pipeline.bfd_packing import iter_packed_bfd
 from halo.data.pipeline.map_cache_key import (
     map_cache_file_name,
@@ -188,10 +189,9 @@ def _forks_workers() -> bool:
 
 class _PickledOnceCallable:
     """A multi-worker map callable that pickles itself once: ``datasets`` pickles the callable into each task serially,
-    about a second each for a captured tokenizer. Under the fork start method nothing is pickled: the pool forks
-    inside the map, after this callable is registered, so a worker reads it from memory by ``cache_key``. Either way
-    ``cache_key`` rides along so the fingerprint ``datasets`` takes, which holds no helper's source, changes with the
-    cache name."""
+    about a second each for a captured tokenizer. Under the fork start method a worker, forked inside the map after
+    this registers, reads it from memory by ``cache_key`` instead. ``cache_key`` rides along so the fingerprint
+    ``datasets`` takes, which holds no helper's source, changes with the cache name."""
 
     def __init__(self, fn: Callable, fn_kwargs: dict | None, cache_key: str):
         self._fn = functools.partial(fn, **fn_kwargs) if fn_kwargs else fn
@@ -369,9 +369,8 @@ def _exit_at_end_of_file(fd: int) -> None:
 def _run_fork_tree(
     dataset: Dataset, fn: Callable, op_kwargs: dict, num_proc: int, cache_file_name: str, pipes: list[tuple[int, int]]
 ) -> NoReturn:
-    """The root of :func:`_shards_mapped_in_fork_tree`'s tree; never returns. Each process forks half the shards it
-    holds to a child, which does the same, then maps its own shard and waits for its children. A failure, its own or
-    a child's death by a signal, is printed and pickled to its rank's pipe. Every process exits once the caller closes
+    """The root of :func:`_shards_mapped_in_fork_tree`'s tree; never returns. A process's failure, its own or a
+    child's death by a signal, is printed and pickled to its rank's pipe; every process exits once the caller closes
     its end of the last pipe."""
     code, rank, count, children = 1, 0, num_proc, []
     try:
@@ -412,13 +411,20 @@ def _run_fork_tree(
 
 
 @contextlib.contextmanager
-def _shards_mapped_in_fork_tree(dataset: Dataset, fn: Callable, op_kwargs: dict, num_proc: int, cache_file_name: str):
-    """Maps each of the ``num_proc`` contiguous shards datasets' multi-worker map would, in a forked process of its
-    own, into the cache file that map then loads; enters once every shard is mapped and its process reaped.
-    datasets forks its workers one by one and starts a manager process before handing out a shard, most of a second
-    on a slow fork: each process here forks half the shards it holds to a child before mapping its own, so the forks
-    run log2-deep. Raises a failed shard's error once the tree is stopped. Forks nothing while a shard set of any
-    worker count is cached, as datasets' map loads that set."""
+def _shards_mapped_in_fork_tree(
+    dataset: Dataset, fn: Callable, op_kwargs: dict, num_proc: int | None, cache_file_name: str
+):
+    """Maps each contiguous shard datasets' multi-worker map would, in a forked process of its own, into the cache
+    file that map then loads, and enters once all are reaped. datasets forks its workers one by one, most of a second
+    each on a slow fork; here each process forks half its shards to a child before mapping its own, so the forks run
+    log2-deep. Raises a failed shard's error once the tree is stopped. Forks nothing off the fork start method, for an
+    in-process or ``with_rank`` map, or while a shard set of any worker count is cached, which datasets' map loads."""
+    # While SIGCHLD is ignored the kernel reaps the tree's processes before their waits can; datasets' pool copes.
+    forks = _forks_workers() and signal.getsignal(signal.SIGCHLD) != signal.SIG_IGN
+    if not (forks and _maps_in_workers(num_proc) and not op_kwargs.get("with_rank")):
+        yield
+        return
+    num_proc = min(num_proc, len(dataset))
     prefix, extension = os.path.splitext(cache_file_name)
     # datasets' map sets this for its workers and restores it only around its own pool.
     with env_pinned("TOKENIZERS_PARALLELISM", "false"):
@@ -459,21 +465,11 @@ def _dealt_map_work(
 ) -> Callable[..., Dataset]:
     """datasets' map of ``fn`` over ``dataset``'s rows dealt by :data:`_DEAL_STRIDE`, as
     :func:`coordinated_dataset_operation` work: its output reads back in the input's order through an indices mapping.
-    Under the fork start method the shards map in :func:`_shards_mapped_in_fork_tree` first. Raises when the map does
-    not write one row per input row, as no order could be given back."""
+    Raises when the map does not write one row per input row, as no order could be given back."""
 
     def run(**kwargs) -> Dataset:
         dealt = _read_through(dataset, _dealing_order(len(dataset), _DEAL_STRIDE), f"dealt by {_DEAL_STRIDE}")
-        # While SIGCHLD is ignored the kernel reaps the tree's processes before their waits can; datasets' pool copes.
-        forked = _forks_workers() and signal.getsignal(signal.SIGCHLD) != signal.SIG_IGN
-        forked = forked and _maps_in_workers(kwargs["num_proc"]) and not op_kwargs.get("with_rank")
-        with (
-            _shards_mapped_in_fork_tree(
-                dealt, fn, op_kwargs, min(kwargs["num_proc"], len(dealt)), kwargs["cache_file_name"]
-            )
-            if forked
-            else contextlib.nullcontext()
-        ):
+        with _shards_mapped_in_fork_tree(dealt, fn, op_kwargs, kwargs["num_proc"], kwargs["cache_file_name"]):
             mapped = dealt.map(fn, desc=desc, **op_kwargs, **kwargs)
         if len(mapped) != len(dataset):
             raise ValueError(
@@ -549,15 +545,14 @@ def _cached_map_or_filter(
         fn = _PickledOnceCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name)
 
     source = dataset if decode_images else _with_undecoded_images(dataset)
+    if json_pinned:
+        fn = build_pinned_map_fn(fn, pinned, batched=op_kwargs.get("batched", False))
     if json_typed:
         work = _typed_map_work(source, fn, desc, op_kwargs, operation_name)
+    elif dealt:
+        work = _dealt_map_work(source, fn, desc, op_kwargs, operation_name)
     else:
-        if json_pinned:
-            fn = build_pinned_map_fn(fn, pinned, batched=op_kwargs.get("batched", False))
-        if dealt:
-            work = _dealt_map_work(source, fn, desc, op_kwargs, operation_name)
-        else:
-            work = _operation_work(operation, source, fn, desc, op_kwargs)
+        work = _operation_work(operation, source, fn, desc, op_kwargs)
 
     return coordinated_dataset_operation(
         work,
@@ -821,16 +816,13 @@ def _pack_bfd_in_process(documents: Dataset, seq_length: int, overflow: str, cac
         groups = iter_packed_bfd(
             documents.data.table, seq_length, _PACK_BATCH_ROWS, positions, on_seq_length_overflow=overflow
         )
-        staged = f"{cache_file_name}.tmp-{uuid.uuid4().hex}"
-        try:
-            with ArrowWriter(path=staged) as writer:
-                for group in groups:
-                    writer.write_table(group)
-                writer.finalize()
-            os.replace(staged, cache_file_name)
-        finally:
-            if os.path.exists(staged):
-                os.remove(staged)
+        with (
+            staged_file(*os.path.split(cache_file_name), durable=False) as staged,
+            ArrowWriter(path=str(staged)) as writer,
+        ):
+            for group in groups:
+                writer.write_table(group)
+            writer.finalize()
     return Dataset.from_file(cache_file_name)
 
 
