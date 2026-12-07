@@ -2,7 +2,9 @@
 """A multi-worker coordinated map asked to deal its rows (``deal_rows=True``) hands them to the workers in turn, so
 each samples the whole split, and gives the output back in the input's order: the rows a single-process map writes."""
 
+import os
 import pickle
+import time
 
 import multiprocess
 import numpy as np
@@ -78,6 +80,46 @@ def test_a_forked_dealt_map_writes_its_shards_without_datasets_worker_pool(monke
     )
 
     assert dealt["doubled"] == [value * 2 for value in range(3000)]
+
+
+def _double(row):
+    return {"doubled": row["value"] * 2}
+
+
+def _refuse_to_fork():
+    raise AssertionError("the map forked")
+
+
+def _fail_or_stall(batch):
+    if 0 in batch["value"]:
+        raise KeyError("row 0 refused")
+    time.sleep(60)
+    return batch
+
+
+def test_a_forked_dealt_map_loads_the_shards_another_worker_count_cached(monkeypatch):
+    dataset = Dataset.from_dict({"value": list(range(3000))})
+    coordinated_map(dataset, _double, desc="cached", num_proc=4, deal_rows=True)
+    monkeypatch.setattr(os, "fork", _refuse_to_fork)
+
+    dealt = coordinated_map(dataset, _double, desc="cached", num_proc=2, deal_rows=True)
+
+    assert dealt["doubled"] == [value * 2 for value in range(3000)]
+
+
+def test_a_forked_dealt_map_raises_a_failed_shards_error_without_waiting_for_the_others():
+    dataset = Dataset.from_dict({"value": list(range(3000))})
+    start = time.monotonic()
+    with pytest.raises(KeyError, match="row 0 refused"):
+        coordinated_map(dataset, _fail_or_stall, desc="failing", num_proc=4, batched=True, deal_rows=True)
+    assert time.monotonic() - start < 30
+
+
+def test_a_forked_dealt_map_leaves_tokenizers_parallelism_as_it_was(monkeypatch):
+    monkeypatch.setenv("TOKENIZERS_PARALLELISM", "true")
+    dataset = Dataset.from_dict({"value": list(range(3000))})
+    coordinated_map(dataset, _double, desc="env", num_proc=4, deal_rows=True)
+    assert os.environ["TOKENIZERS_PARALLELISM"] == "true"
 
 
 def test_a_dealt_map_that_changes_the_row_count_raises():

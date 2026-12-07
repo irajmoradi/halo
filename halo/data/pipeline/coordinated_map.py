@@ -5,10 +5,13 @@ import contextlib
 import copy
 import dataclasses
 import functools
+import glob
 import inspect
 import logging
 import os
 import shutil
+import signal
+import traceback
 import types
 import uuid
 import weakref
@@ -50,7 +53,7 @@ from halo.data.pipeline.rejected_rows import (
     valid_example_mask,
 )
 from halo.data.sources.dataset_cache import publish_cached_download
-from halo.env import env_int
+from halo.env import env_int, env_pinned
 from halo.hardware import available_cpu_count
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
@@ -353,40 +356,63 @@ def _shards_mapped_in_fork_tree(dataset: Dataset, fn: Callable, op_kwargs: dict,
     own, into the cache file that map then loads; enters once every shard is mapped, reaps the processes on exit.
     datasets forks its workers one by one and starts a manager process before handing out a shard, most of a second
     on a slow fork: each process here forks half the shards it holds to a child before mapping its own, so the forks
-    run log2-deep. A shard whose map fails stays unwritten, for datasets' map to map again and raise from."""
+    run log2-deep. Raises a failed shard's error once the tree is killed. Forks nothing while a shard set of any worker
+    count is cached, as datasets' map loads that set."""
     prefix, extension = os.path.splitext(cache_file_name)
-    read_end, write_end = os.pipe()
-    root = os.fork()
-    if root == 0:
-        children = []
-        try:
-            os.close(read_end)
-            os.environ["TOKENIZERS_PARALLELISM"] = "false"
-            datasets.disable_progress_bars()
-            rank, count = 0, num_proc
-            while count > 1:
-                child = os.fork()
-                if child == 0:
-                    rank, count, children = rank + count - count // 2, count // 2, []
-                else:
-                    children.append(child)
-                    count -= count // 2
-            suffix = op_kwargs.get("suffix_template", _SHARD_SUFFIX).format(rank=rank, num_proc=num_proc)
-            if not os.path.exists(prefix + suffix + extension):
+    # datasets' map sets this for its workers and restores it only around its own pool.
+    with env_pinned("TOKENIZERS_PARALLELISM", "false"):
+        if glob.glob(f"{glob.escape(prefix)}*{extension}"):
+            yield
+            return
+        read_end, write_end = os.pipe()
+        root = os.fork()
+        if root == 0:
+            children, failed = [], True
+            try:
+                os.setpgid(0, 0)
+                os.close(read_end)
+                datasets.disable_progress_bars()
+                rank, count = 0, num_proc
+                while count > 1:
+                    child = os.fork()
+                    if child == 0:
+                        rank, count, children = rank + count - count // 2, count // 2, []
+                    else:
+                        children.append(child)
+                        count -= count // 2
+                suffix = op_kwargs.get("suffix_template", _SHARD_SUFFIX).format(rank=rank, num_proc=num_proc)
                 shard = dataset.shard(num_shards=num_proc, index=rank, contiguous=True)
                 shard.map(fn, **op_kwargs, cache_file_name=prefix + suffix + extension)
+                failed = False
+            except BaseException as error:
+                traceback.print_exc()
+                os.write(write_end, ForkingPickler.dumps(error))
+            finally:
+                os.close(write_end)  # the parent reads end of file once every process has closed its copy
+                for child in children:
+                    failed |= os.waitpid(child, 0)[1] != 0
+                os._exit(int(failed))
+        os.close(write_end)
+        try:
+            os.setpgid(root, root)  # as the root does, so the tree is one group to kill whichever runs first
+            if report := os.read(read_end, 1 << 16):  # a failed shard's error: the rest of the tree stops
+                os.killpg(root, signal.SIGKILL)
+                while chunk := os.read(read_end, 1 << 16):
+                    report += chunk
+                raise ForkingPickler.loads(report)
+            yield
+        except BaseException:
+            os.killpg(root, signal.SIGKILL)
+            raise
         finally:
-            os.close(write_end)  # the parent reads end of file once every process has closed its copy
-            for child in children:
-                os.waitpid(child, 0)
-            os._exit(0)
-    os.close(write_end)
-    try:
-        os.read(read_end, 1)
-        yield
-    finally:
-        os.close(read_end)
-        os.waitpid(root, 0)
+            os.close(read_end)
+            status = os.waitpid(root, 0)[1]
+        if status:
+            raise RuntimeError(
+                f"A process mapping a shard into {cache_file_name} ended with wait status {status} and reported no "
+                f"error (any traceback is above): a kill signal is most often the out-of-memory killer. Map with "
+                f"fewer workers (num_proc)."
+            )
 
 
 def _dealt_map_work(
@@ -401,7 +427,9 @@ def _dealt_map_work(
         dealt = _read_through(dataset, _dealing_order(len(dataset), _DEAL_STRIDE), f"dealt by {_DEAL_STRIDE}")
         forked = _forks_workers() and _maps_in_workers(kwargs["num_proc"]) and not op_kwargs.get("with_rank")
         with (
-            _shards_mapped_in_fork_tree(dealt, fn, op_kwargs, kwargs["num_proc"], kwargs["cache_file_name"])
+            _shards_mapped_in_fork_tree(
+                dealt, fn, op_kwargs, min(kwargs["num_proc"], len(dealt)), kwargs["cache_file_name"]
+            )
             if forked
             else contextlib.nullcontext()
         ):
