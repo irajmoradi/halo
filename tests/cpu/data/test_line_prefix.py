@@ -131,6 +131,25 @@ def test_processor_rows_keep_the_tokens_read(truncate, read_tokens, monkeypatch)
         assert cut.equals(whole)
 
 
+def _left_truncating(tokenizer):
+    tokenizer.backend_tokenizer.enable_truncation(5)
+
+
+def _left_splitting_special_tokens(tokenizer):
+    tokenizer.backend_tokenizer.encode_special_tokens = True
+
+
+@pytest.mark.parametrize("change", [_left_truncating, _left_splitting_special_tokens])
+def test_processor_rows_follow_the_tokenizer_call_whatever_its_backend_holds(change):
+    tokenizer = _byte_level_tokenizer()
+    texts = [f"{text}</s>{text}" for text in _DOCUMENTS[:20]]
+    change(tokenizer)
+    expected = tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"]
+    change(tokenizer)
+    rows = build_text_batch_processor(tokenizer, max_length=4096, truncate=False)({"text": texts})
+    assert rows["input_ids"].to_pylist() == [[*ids, tokenizer.eos_token_id] for ids in expected]
+
+
 def test_bfd_bake_packs_the_same_rows(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
     tokenizer = _byte_level_tokenizer()
