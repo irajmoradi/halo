@@ -109,14 +109,17 @@ def iter_packed_bfd(
         table_lengths[rows], seq_length, on_seq_length_overflow
     )
     sources = [_row_values(column) for column in columns]
-    length_type = pa.int64() if pa.types.is_large_list(columns[0].type) else pa.int32()
+    large = pa.types.is_large_list(columns[0].type)
+    list_type = pa.LargeListArray if large else pa.ListArray
+    offset_type = np.int64 if large else np.int32
 
     def packed_group(order: list[int], totals: list[int], sizes: list[int]) -> pa.Table:
         picked = np.asarray(order, dtype=np.int64)
         source_rows = rows[fragment_rows[picked]]
         lengths = fragment_lengths[picked]
+        offsets = pa.array(np.cumsum([0, *totals]).astype(offset_type))
         packed = []
-        for column, (values, chunk_of_row, first_value) in zip(columns, sources, strict=True):
+        for values, chunk_of_row, first_value in sources:
             pieces = [
                 values[chunk].slice(first, length)
                 for chunk, first, length in zip(
@@ -126,12 +129,9 @@ def iter_packed_bfd(
                     strict=True,
                 )
             ]
-            offset_type = np.int64 if pa.types.is_large_list(column.type) else np.int32
-            offsets = pa.array(np.cumsum([0, *totals]).astype(offset_type))
-            list_type = pa.LargeListArray if pa.types.is_large_list(column.type) else pa.ListArray
             packed.append(list_type.from_arrays(offsets, pa.concat_arrays(pieces)))
         seq_lengths = pa.ListArray.from_arrays(
-            pa.array(np.cumsum([0, *sizes]).astype(np.int32)), pa.array(lengths, type=length_type)
+            pa.array(np.cumsum([0, *sizes]).astype(np.int32)), pa.array(lengths.astype(offset_type))
         )
         return pa.Table.from_arrays([*packed, seq_lengths], names=[*table.column_names, "seq_lengths"])
 
@@ -141,8 +141,6 @@ def iter_packed_bfd(
     held = 0
     batch_edges = np.searchsorted(fragment_rows, np.arange(0, len(rows) + batch_rows, batch_rows))
     for begin, end in zip(batch_edges[:-1], batch_edges[1:], strict=True):
-        if begin == end:
-            continue
         # TRL's stable sort, longest first: equal lengths keep their order in the batch.
         by_length = np.argsort(-fragment_lengths[begin:end], kind="stable")
         bins, bin_totals = _best_fit_bins(fragment_lengths[begin:end][by_length], by_length, seq_length)

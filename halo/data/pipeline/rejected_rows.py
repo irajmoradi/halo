@@ -108,36 +108,25 @@ def _is_integer_list(kind: pa.DataType) -> bool:
 def is_judged_in_arrow(schema: pa.Schema, filter_field: str = "input_ids") -> bool:
     """Whether :func:`valid_example_mask` can judge rows of ``schema``: ``filter_field`` and any ``attention_mask``
     hold lists of integers, whose stored values are the values a row predicate reads."""
-    names = schema.names
-    if filter_field not in names or not _is_integer_list(schema.field(filter_field).type):
+    if filter_field not in schema.names or not _is_integer_list(schema.field(filter_field).type):
         return False
-    return "attention_mask" not in names or _is_integer_list(schema.field("attention_mask").type)
-
-
-def _rows_with_nonzero(lists: pa.ChunkedArray) -> np.ndarray:
-    """Per row of an integer-list column, whether it holds a non-zero value, a null counting as zero, settled by its
-    first value where that is non-zero: only a row opening with a zero or null (a rejection row) is read whole. Runs
-    on the chunks as they are, as concatenating them would copy, and page in, every value of the column."""
-    lengths = pc.fill_null(pc.list_value_length(lists), 0).to_numpy()
-    keep = np.zeros(len(lengths), dtype=bool)
-    first = pc.list_flatten(pc.list_slice(lists, 0, 1))
-    keep[lengths > 0] = pc.fill_null(pc.not_equal(first, 0), False).to_numpy()
-    undecided = (lengths > 0) & ~keep
-    # A filter runs chunk by chunk, where a take concatenates them all, even to take no row.
-    keep[undecided] = [any(row) for row in lists.filter(pa.array(undecided)).to_pylist()]
-    return keep
+    return "attention_mask" not in schema.names or _is_integer_list(schema.field("attention_mask").type)
 
 
 def valid_example_mask(table: pa.Table, filter_field: str = "input_ids") -> np.ndarray:
-    """:func:`is_valid_example` per row of an Arrow table that :func:`is_judged_in_arrow` accepts, from list offsets and
-    first mask values, scanning only a mask that opens with a zero or null, so no id becomes a Python object: a
-    non-null, non-empty ``filter_field`` list beside an ``attention_mask`` that is absent, null or holds a non-zero
-    value."""
+    """:func:`is_valid_example` per row of a table :func:`is_judged_in_arrow` accepts, a null mask value counting as
+    zero. Only a mask opening with a zero or null (a rejection row) is read whole, through a filter: it runs chunk by
+    chunk, where a take or a concatenation would copy, and page in, every value of the column."""
     keep = pc.fill_null(pc.greater(pc.list_value_length(table.column(filter_field)), 0), False).to_numpy()
-    if "attention_mask" in table.column_names:
-        mask = table.column("attention_mask")
-        keep &= mask.is_null().to_numpy() | _rows_with_nonzero(mask)
-    return keep
+    if "attention_mask" not in table.column_names:
+        return keep
+    mask = table.column("attention_mask")
+    opened = pc.fill_null(pc.greater(pc.list_value_length(mask), 0), False).to_numpy()
+    passes = mask.is_null().to_numpy()
+    passes[opened] = pc.fill_null(pc.not_equal(pc.list_flatten(pc.list_slice(mask, 0, 1)), 0), False).to_numpy()
+    undecided = opened & ~passes
+    passes[undecided] = [any(row) for row in mask.filter(pa.array(undecided)).to_pylist()]
+    return keep & passes
 
 
 def dataset_total_size(dataset: Dataset | DatasetDict) -> int:
