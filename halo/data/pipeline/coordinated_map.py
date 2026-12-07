@@ -3,7 +3,6 @@ deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` 
 
 import contextlib
 import copy
-import ctypes
 import dataclasses
 import functools
 import glob
@@ -12,6 +11,7 @@ import logging
 import os
 import shutil
 import signal
+import threading
 import traceback
 import types
 import uuid
@@ -78,11 +78,6 @@ _SHARD_SUFFIX = inspect.signature(Dataset.map).parameters["suffix_template"].def
 _DEAL_STRIDE = 1024
 # Rows per chunk of an index table :func:`_read_through` builds.
 _INDEX_CHUNK_ROWS = 1 << 16
-# Signals a fork-tree process takes the default action on, so no handler of its parent's runs in it.
-_TREE_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-# <linux/prctl.h>: a fork-tree process dies with the one that forked it.
-_PR_SET_PDEATHSIG = 1
-_LIBC = ctypes.CDLL(None, use_errno=True)
 
 
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -357,50 +352,61 @@ def _dealt_positions(num_rows: int, stride: int) -> np.ndarray:
     return starts[rows % stride] + rows // stride
 
 
+def _process_end(status: int) -> str:
+    """How a reaped process ended, from its wait status."""
+    code = os.waitstatus_to_exitcode(status)
+    if code >= 0:
+        return f"exited with code {code}"
+    killer = " (most often by the out-of-memory killer)" if code == -signal.SIGKILL else ""
+    return f"was killed by {signal.Signals(-code).name}{killer}"
+
+
+def _exit_at_end_of_file(fd: int) -> None:
+    os.read(fd, 1)  # nothing is written to it: returns once every write end is closed
+    os._exit(1)
+
+
 def _run_fork_tree(
-    dataset: Dataset,
-    fn: Callable,
-    op_kwargs: dict,
-    num_proc: int,
-    cache_file_name: str,
-    reports: list[int],
-    parent: int,
+    dataset: Dataset, fn: Callable, op_kwargs: dict, num_proc: int, cache_file_name: str, pipes: list[tuple[int, int]]
 ) -> NoReturn:
-    """A process of :func:`_shards_mapped_in_fork_tree`'s tree; never returns. It forks half the shards it holds to a
-    child, which does the same, then maps its own shard and pickles a failure to its rank's report pipe, closing that
-    pipe once the shard is done. Each process dies with the one that forked it."""
-    code, children = 1, []
+    """The root of :func:`_shards_mapped_in_fork_tree`'s tree; never returns. Each process forks half the shards it
+    holds to a child, which does the same, then maps its own shard and waits for its children. A failure, its own or
+    a child's death by a signal, is printed and pickled to its rank's pipe. Every process exits once the caller closes
+    its end of the last pipe."""
+    code, rank, count, children = 1, 0, num_proc, []
     try:
-        for signum in _TREE_SIGNALS:
-            signal.signal(signum, signal.SIG_DFL)
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, _TREE_SIGNALS)
-        datasets.disable_progress_bars()
-        rank, count = 0, num_proc
-        while True:
-            if _LIBC.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL) != 0 or os.getppid() != parent:
-                return  # its parent is already gone, or it cannot die with it
-            if count == 1:
-                break
-            forker, child = os.getpid(), os.fork()
+        os.close(pipes[-1][1])
+        while count > 1:
+            child = os.fork()
             if child == 0:
-                rank, count, children, parent = rank + count - count // 2, count // 2, [], forker
+                rank, count, children = rank + count - count // 2, count // 2, []
             else:
                 children.append(child)
                 count -= count // 2
-        for fd in reports[:rank] + reports[rank + 1 :]:
-            os.close(fd)
-        with open(reports[rank], "wb") as report:
-            try:
-                suffix = op_kwargs.get("suffix_template", _SHARD_SUFFIX).format(rank=rank, num_proc=num_proc)
-                prefix, extension = os.path.splitext(cache_file_name)
-                shard = dataset.shard(num_shards=num_proc, index=rank, contiguous=True)
-                shard.map(fn, **op_kwargs, cache_file_name=prefix + suffix + extension)
-                code = 0
-            except BaseException as error:
-                traceback.print_exc()
-                report.write(ForkingPickler.dumps(error))
+        for _, write in pipes[:rank] + pipes[rank + 1 : -1]:
+            os.close(write)
+        threading.Thread(target=_exit_at_end_of_file, args=(pipes[-1][0],), daemon=True).start()
+        datasets.disable_progress_bars()
+        suffix = op_kwargs.get("suffix_template", _SHARD_SUFFIX).format(rank=rank, num_proc=num_proc)
+        prefix, extension = os.path.splitext(cache_file_name)
+        shard = dataset.shard(num_shards=num_proc, index=rank, contiguous=True)
+        shard.map(fn, **op_kwargs, cache_file_name=prefix + suffix + extension)
+        code = 0
         for child in children:
-            code |= os.waitpid(child, 0)[1] != 0
+            status = os.waitpid(child, 0)[1]
+            if os.WIFSIGNALED(status):
+                raise RuntimeError(f"A process mapping a shard into {cache_file_name} {_process_end(status)}.")
+            code = code or os.waitstatus_to_exitcode(status)
+    except BaseException as error:
+        code = 1
+        traceback.print_exc()
+        try:
+            report = ForkingPickler.dumps(error)
+            ForkingPickler.loads(report)  # the caller rebuilds it
+        except Exception:
+            report = ForkingPickler.dumps(RuntimeError(f"{type(error).__name__}: {error}"))
+        with open(pipes[rank][1], "wb", closefd=False) as pipe:
+            pipe.write(report)
     finally:
         os._exit(code)
 
@@ -411,52 +417,40 @@ def _shards_mapped_in_fork_tree(dataset: Dataset, fn: Callable, op_kwargs: dict,
     own, into the cache file that map then loads; enters once every shard is mapped and its process reaped.
     datasets forks its workers one by one and starts a manager process before handing out a shard, most of a second
     on a slow fork: each process here forks half the shards it holds to a child before mapping its own, so the forks
-    run log2-deep. Raises a failed shard's error once the tree is killed. Forks nothing while a shard set of any worker
-    count is cached, as datasets' map loads that set."""
+    run log2-deep. Raises a failed shard's error once the tree is stopped. Forks nothing while a shard set of any
+    worker count is cached, as datasets' map loads that set."""
     prefix, extension = os.path.splitext(cache_file_name)
     # datasets' map sets this for its workers and restores it only around its own pool.
     with env_pinned("TOKENIZERS_PARALLELISM", "false"):
         if glob.glob(f"{glob.escape(prefix)}*{extension}"):
             yield
             return
-        reads, writes, root = [], [], None
+        pipes, held, root = [], [], None
         try:
-            for _ in range(num_proc):  # one per shard, so no two failures' reports interleave
-                read, write = os.pipe()
-                reads.append(read)
-                writes.append(write)
-            parent = os.getpid()
-            mask = signal.pthread_sigmask(signal.SIG_BLOCK, _TREE_SIGNALS)  # until the child drops their handlers
-            try:
-                root = os.fork()
-                if root == 0:
-                    _run_fork_tree(dataset, fn, op_kwargs, num_proc, cache_file_name, writes, parent)
-            finally:
-                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-            while writes:
-                os.close(writes.pop())
-            pending = list(reads)
+            for _ in range(num_proc + 1):  # a report pipe per shard, so none interleave, then the tree's lifeline
+                pipes.append(os.pipe())
+                held.extend(pipes[-1])
+            root = os.fork()
+            if root == 0:
+                _run_fork_tree(dataset, fn, op_kwargs, num_proc, cache_file_name, pipes)
+            for _, write in pipes[:-1]:
+                os.close(write)
+                held.remove(write)
+            pending = [read for read, _ in pipes[:-1]]
             while pending:
                 ready = multiprocess.connection.wait(pending)[0]
                 pending.remove(ready)
                 if report := b"".join(iter(functools.partial(os.read, ready, 1 << 16), b"")):
                     raise ForkingPickler.loads(report)
             status, root = os.waitpid(root, 0)[1], None
-        except BaseException:
-            if root:
-                os.kill(root, signal.SIGKILL)  # its descendants die with it
-            raise
         finally:
-            for fd in reads + writes:
+            for fd in held:  # closing the lifeline stops what is left of the tree
                 os.close(fd)
             if root:
-                os.waitpid(root, 0)
+                with contextlib.suppress(ChildProcessError):
+                    os.waitpid(root, 0)
         if status:
-            raise RuntimeError(
-                f"A process mapping a shard into {cache_file_name} ended with wait status {status} and reported no "
-                f"error (any traceback is above): a kill signal is most often the out-of-memory killer. Map with "
-                f"fewer workers (num_proc)."
-            )
+            raise RuntimeError(f"The process mapping shards into {cache_file_name} {_process_end(status)}.")
         yield
 
 
@@ -470,7 +464,9 @@ def _dealt_map_work(
 
     def run(**kwargs) -> Dataset:
         dealt = _read_through(dataset, _dealing_order(len(dataset), _DEAL_STRIDE), f"dealt by {_DEAL_STRIDE}")
-        forked = _forks_workers() and _maps_in_workers(kwargs["num_proc"]) and not op_kwargs.get("with_rank")
+        # While SIGCHLD is ignored the kernel reaps the tree's processes before their waits can; datasets' pool copes.
+        forked = _forks_workers() and signal.getsignal(signal.SIGCHLD) != signal.SIG_IGN
+        forked = forked and _maps_in_workers(kwargs["num_proc"]) and not op_kwargs.get("with_rank")
         with (
             _shards_mapped_in_fork_tree(
                 dealt, fn, op_kwargs, min(kwargs["num_proc"], len(dealt)), kwargs["cache_file_name"]

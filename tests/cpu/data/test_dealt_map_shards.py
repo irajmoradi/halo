@@ -104,8 +104,9 @@ def _killed_at_row_zero(row):
     return row
 
 
-def _process_state(row):
-    return {"group": os.getpgid(0), "sigterm_default": signal.getsignal(signal.SIGTERM) == signal.SIG_DFL}
+def _hung_up(row):
+    os.kill(os.getpid(), signal.SIGHUP)
+    return {"group": os.getpgid(0)}
 
 
 def test_a_forked_dealt_map_loads_the_shards_another_worker_count_cached(monkeypatch):
@@ -129,19 +130,29 @@ def test_a_forked_dealt_map_raises_a_failed_shards_error_without_waiting_for_the
 def test_a_forked_dealt_map_raises_a_killed_shard_without_mapping_it_again(monkeypatch):
     monkeypatch.setattr(multiprocess, "Pool", _refuse)
     dataset = Dataset.from_dict({"value": list(range(3000))})
-    with pytest.raises(RuntimeError, match="wait status"):
+    with pytest.raises(RuntimeError, match="killed by SIGKILL"):
         coordinated_map(dataset, _killed_at_row_zero, desc="killed", num_proc=4, deal_rows=True)
 
 
-def test_a_forked_dealt_maps_processes_share_the_callers_group_not_its_signal_handlers():
-    """So a kill of the caller's process group reaches them, and no handler of the caller's unwinds its stack."""
-    held = signal.signal(signal.SIGTERM, lambda signum, frame: None)
+def test_a_forked_dealt_maps_processes_share_the_callers_group_and_the_signals_it_ignores():
+    """As datasets' pool workers do: a kill of the caller's group reaches them, a hangup it ignores does not."""
+    held = signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:
         dataset = Dataset.from_dict({"value": list(range(3000))})
-        mapped = coordinated_map(dataset, _process_state, desc="state", num_proc=4, deal_rows=True)
+        mapped = coordinated_map(dataset, _hung_up, desc="hung up", num_proc=4, deal_rows=True)
     finally:
-        signal.signal(signal.SIGTERM, held)
-    assert set(mapped["group"]) == {os.getpgid(0)} and all(mapped["sigterm_default"])
+        signal.signal(signal.SIGHUP, held)
+    assert set(mapped["group"]) == {os.getpgid(0)}
+
+
+def test_a_dealt_map_maps_while_sigchld_is_ignored():
+    held = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        dataset = Dataset.from_dict({"value": list(range(3000))})
+        mapped = coordinated_map(dataset, _double, desc="sigchld", num_proc=4, deal_rows=True)
+    finally:
+        signal.signal(signal.SIGCHLD, held)
+    assert mapped["doubled"] == [value * 2 for value in range(3000)]
 
 
 def test_a_forked_dealt_map_leaves_tokenizers_parallelism_as_it_was(monkeypatch):
