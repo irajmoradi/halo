@@ -92,7 +92,7 @@ def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> 
 # The strategies TRL's per-batch packer packs on the map's workers.
 _TRL_PACKERS = {"wrapped": _pack_wrapped_with_document_lengths}
 # The best-fit-decreasing strategies packed in-process by :func:`iter_packed_bfd`, by their overflow handling.
-_IN_PROCESS_BFD_OVERFLOW = {"bfd": "truncate", "bfd_split": "split"}
+BFD_OVERFLOW_BY_STRATEGY = {"bfd": "truncate", "bfd_split": "split"}
 
 
 def dataset_num_proc_override() -> int | None:
@@ -727,7 +727,7 @@ def coordinated_pack(
     single-process pack's. A best-fit-decreasing strategy packs in-process (:func:`_pack_bfd_in_process`); ``wrapped``
     packs whole batches on ``num_proc`` workers. The packed rows carry no ``attention_mask``: the packing collator
     builds its own and drops it."""
-    strategies = sorted({*_TRL_PACKERS, *_IN_PROCESS_BFD_OVERFLOW})
+    strategies = sorted({*_TRL_PACKERS, *BFD_OVERFLOW_BY_STRATEGY})
     if strategy not in strategies:
         raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {strategies}.")
     operation_name = f"packing the {split} split"
@@ -740,7 +740,7 @@ def coordinated_pack(
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
 
-    if strategy in _IN_PROCESS_BFD_OVERFLOW:
+    if strategy in BFD_OVERFLOW_BY_STRATEGY:
         num_proc = 1
 
         def pack_rows(**operation_kwargs) -> Dataset:
@@ -748,7 +748,7 @@ def coordinated_pack(
             return _pack_bfd_in_process(
                 documents,
                 seq_length,
-                _IN_PROCESS_BFD_OVERFLOW[strategy],
+                BFD_OVERFLOW_BY_STRATEGY[strategy],
                 operation_kwargs["cache_file_name"],
                 operation_kwargs["load_from_cache_file"],
             )

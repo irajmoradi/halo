@@ -29,6 +29,8 @@ _CL100K = (
 )
 # Trailing whitespace tried before newline runs: a line's last blanks split from its newline only when a line follows.
 _LOOKAHEAD_FIRST = r"\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s*[\r\n]+|\s+"
+# Tekken with a dash, like a slash, carried past a line end: "!\n-" is one piece.
+_DASH_CARRIED = _TEKKEN.replace(r"[\r\n/]*", r"[\r\n/-]*")
 _WORDS = ("data", "Halo", "packing", "tokens", "über", "naïve", "中文", "x2", "3.14", "don't", "été")
 _PUNCT = (".", ",", "!", "?", "/", "//", "--", "'", '"', "(", ")", ":", "—")
 _BREAKS = ("\n", "\n\n", " \n", "  \n\n", "\r\n", "\n ", "\n\t", "\n/", ".\n", ".\n/", "?\n\n//", "\n\n\n")
@@ -71,6 +73,7 @@ def test_gate_accepts_gpt_style_splits():
     "tokenizer",
     [
         pytest.param(lambda: _byte_level_tokenizer(_LOOKAHEAD_FIRST), id="lookahead-before-newlines"),
+        pytest.param(lambda: _byte_level_tokenizer(_DASH_CARRIED), id="dash-carried-past-line-end"),
         pytest.param(lambda: _byte_level_tokenizer(normalizer=normalizers.NFC()), id="normalizer"),
         pytest.param(lambda: _byte_level_tokenizer(added=[AddedToken("<x>", lstrip=True)]), id="lstrip-added-token"),
         pytest.param(lambda: _byte_level_tokenizer(added=["a\nb"]), id="added-token-with-newline"),
@@ -78,6 +81,16 @@ def test_gate_accepts_gpt_style_splits():
 )
 def test_gate_refuses_splits_that_can_join_lines(tokenizer):
     assert not supports_line_prefix_encoding(tokenizer())
+
+
+def test_gate_refuses_a_custom_python_pre_tokenizer():
+    class _Lines:
+        def pre_tokenize(self, pretok):
+            pretok.split(lambda i, piece: [piece])
+
+    tokenizer = _byte_level_tokenizer()
+    tokenizer.backend_tokenizer.pre_tokenizer = pre_tokenizers.PreTokenizer.custom(_Lines())
+    assert not supports_line_prefix_encoding(tokenizer)
 
 
 def test_gate_refuses_a_tokenizer_without_a_rust_backend():
@@ -127,3 +140,7 @@ def test_bfd_bake_packs_the_same_rows(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache-whole"))
     whole = preprocess_dataset(dataset, tokenizer, config)["train"]
     assert cut.data.table.equals(whole.data.table)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

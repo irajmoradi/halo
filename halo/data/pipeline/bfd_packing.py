@@ -1,10 +1,8 @@
 """Best-fit-decreasing packing of token-list rows, row for row TRL's batched ``pack_dataset`` with ``_pack_bfd``.
 
-TRL packs each batch's rows apart: it gathers them, finds each one's bin with a segment tree walked in Python and
-gathers them again in bin order. The tree only ever answers "the smallest free space that holds this length", over a
-set of distinct spaces, so here a sorted list and :func:`bisect.bisect_left` answer it, from the row lengths alone,
-and each kept token is copied once, from its own chunk into a group of packed rows.
-"""
+TRL finds each row's bin with a segment tree walked in Python, which only answers "the smallest free space that holds
+this length": a sorted list and :func:`bisect.bisect_left` answer it here from the row lengths alone, and each kept
+token is copied once, from its own chunk into a group of packed rows."""
 
 import bisect
 from collections import defaultdict, deque

@@ -2,6 +2,7 @@
 
 import json
 
+from tokenizers.pre_tokenizers import PreTokenizer
 from transformers import PreTrainedTokenizer
 
 # The first piece's length in characters per token wanted: low, so a piece rarely carries tokens no one reads.
@@ -9,8 +10,30 @@ _FIRST_PIECE_CHARS_PER_TOKEN = 4
 # A later piece's margin over the characters the document has spent per token so far.
 _PIECE_MARGIN = 1.1
 # Line ends and line openers the pre-tokenizer must split between, each pair checked once per tokenizer.
-_LINE_ENDS = ("w", "w ", "w  ", "W.", "w\t", "w\r", "w\n", " ", "1", "\u4e2d", "!?")
-_LINE_OPENERS = ("A", "a", "1", ".", "'", "<", "_", "\\", "\u00e9", "\u4e2d", "\u0301", "\U0001f642")
+_LINE_ENDS = (
+    "w",
+    "w ",
+    "w  ",
+    "W.",
+    "w-",
+    "w)",
+    'w"',
+    "w'",
+    "w\t",
+    "w\r",
+    "w\n",
+    " ",
+    " \t",
+    "1",
+    "1.",
+    "\u4e2d",
+    "!?",
+)
+# Every ASCII punctuation mark but ``/``, which a cut never precedes, and a member of each letter, mark and number class.
+_LINE_OPENERS = (
+    *"!\"#$%&'()*+,-.:;<=>?@[\\]^_`{|}~",
+    *("A", "a", "\u01c5", "\u02b0", "\u4e2d", "\u00e9", "\u0301", "1", "\u00b2", "\u216b", "\U0001f642"),
+)
 
 
 def _is_line_split_pre_tokenizer(state: dict) -> bool:
@@ -31,7 +54,7 @@ def _is_line_split_pre_tokenizer(state: dict) -> bool:
     )
 
 
-def _splits_at_line_starts(pre_tokenizer) -> bool:
+def _is_split_at_every_line_start(pre_tokenizer: PreTokenizer) -> bool:
     """Whether every line end and opener pair splits at the line start, the pieces before it as the line end's own."""
     for end in _LINE_ENDS:
         head = end + "\n"
@@ -47,8 +70,9 @@ def _splits_at_line_starts(pre_tokenizer) -> bool:
 def supports_line_prefix_encoding(tokenizer: PreTrainedTokenizer) -> bool:
     """Whether a line start that follows a newline and opens neither whitespace nor ``/`` always begins a new token:
     true of the GPT-style byte-level BPE splits (o200k, cl100k, Tekken), whose regexes end a match at a newline run
-    and never open a word with one, and checked on the pre-tokenizer itself. A normalizer, BPE dropout, or an added
-    token that strips leading whitespace or holds a newline could join the two sides, so any of them rules it out."""
+    and never open a word with one; the pre-tokenizer must split every line end and opener of a fixed grid there. A
+    normalizer, BPE dropout, or an added token that strips leading whitespace or holds a newline could join the two
+    sides, so any of them rules it out."""
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is None or backend.normalizer is not None or backend.pre_tokenizer is None:
         return False
@@ -57,9 +81,11 @@ def supports_line_prefix_encoding(tokenizer: PreTrainedTokenizer) -> bool:
     if any(token.lstrip or "\n" in token.content for token in tokenizer.added_tokens_decoder.values()):
         return False
     pre_tokenizer = backend.pre_tokenizer
-    return _is_line_split_pre_tokenizer(json.loads(pre_tokenizer.__getstate__())) and _splits_at_line_starts(
-        pre_tokenizer
-    )
+    try:
+        state = json.loads(pre_tokenizer.__getstate__())
+    except Exception:  # A custom Python pre-tokenizer has no serialized form.
+        return False
+    return _is_line_split_pre_tokenizer(state) and _is_split_at_every_line_start(pre_tokenizer)
 
 
 def _line_start_at_or_after(text: str, position: int) -> int:

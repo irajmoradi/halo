@@ -109,3 +109,7 @@ def test_iter_packed_bfd_reads_columns_chunked_apart_with_empty_chunks():
     )
     expected = _batch_by_batch(documents, np.arange(900), 512, 100, "truncate")
     assert _packed(table, 512, 100).equals(expected.combine_chunks())
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

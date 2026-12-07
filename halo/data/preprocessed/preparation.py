@@ -8,7 +8,7 @@ from typing import Any
 from datasets import Dataset, DatasetDict
 
 from halo.data.chat_render import resolve_final_turn_closers
-from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import BFD_OVERFLOW_BY_STRATEGY, coordinated_pack, resolve_map_num_proc
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
@@ -124,8 +124,9 @@ def _tokenize_splits(
     config: PreprocessingConfig,
     eos_token_ids: frozenset[int] | None,
 ) -> dict[str, Dataset]:
-    # bfd keeps each document's first max_length tokens and drops the rest.
-    read_tokens = config.max_length if config.pack_sequences and config.packing_strategy == "bfd" else None
+    # A truncating packer keeps each document's first max_length tokens and drops the rest.
+    truncates = config.pack_sequences and BFD_OVERFLOW_BY_STRATEGY.get(config.packing_strategy) == "truncate"
+    read_tokens = config.max_length if truncates else None
     tokenized = {}
     for split, split_data in splits.items():
         if split_data is None:
