@@ -122,8 +122,9 @@ def _rows_with_nonzero(lists: pa.ChunkedArray) -> np.ndarray:
     keep = np.zeros(len(lengths), dtype=bool)
     first = pc.list_flatten(pc.list_slice(lists, 0, 1))
     keep[lengths > 0] = pc.fill_null(pc.not_equal(first, 0), False).to_numpy()
-    undecided = np.flatnonzero((lengths > 0) & ~keep)
-    keep[undecided] = [any(row) for row in lists.take(pa.array(undecided)).to_pylist()]
+    undecided = (lengths > 0) & ~keep
+    # A filter runs chunk by chunk, where a take concatenates them all, even to take no row.
+    keep[undecided] = [any(row) for row in lists.filter(pa.array(undecided)).to_pylist()]
     return keep
 
 
