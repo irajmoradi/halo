@@ -20,8 +20,8 @@ bit-identical, both `input_ids` and `seq_lengths`.
 
 1. Raw text is encoded a batch per tokenizer call (`build_text_batch_processor`). Before, each document had its own
    call. The batched Rust encode uses fewer CPU-seconds per token.
-2. The batch processor returns an Arrow table of int32 ids and an int8 mask, the types `datasets` stores, filled
-   from the encoded ids with numpy. Before, it built a Python list per row, which `datasets` then scanned and
+2. The batch processor returns an Arrow table of int32 ids and an int8 mask, the types `datasets` stores, built
+   by pyarrow from the encoded ids. Before, it built a Python list per row, which `datasets` then scanned and
    converted back to Arrow.
 3. Under the fork start method, map workers read the map callable from memory by its cache key. Before, every worker
    unpickled the captured tokenizer before its first batch. A gigatoken proxy rebuilds its Rust backend in the child.
@@ -49,16 +49,16 @@ bit-identical, both `input_ids` and `seq_lengths`.
 
 ## Result
 
-Rows per second over the row's pinned 100,000-document FineWeb-Edu sample, 16 map workers on 16 pinned CPUs: 3,191.1
-at `base_commit` and 6,058.0 with the change, 1.898x, outside the noise margin of 6.9%. Both sides ran in one Modal
+Rows per second over the row's pinned 100,000-document FineWeb-Edu sample, 16 map workers on 16 pinned CPUs: 3,297.0
+at `base_commit` and 5,993.4 with the change, 1.818x, outside the noise margin of 7.9%. Both sides ran in one Modal
 CPU container, 3 interleaved repeats each after a warm-up launch, and every check passed (inputs, batch_digests,
-cold_launches, whole_launch). The row has no seed. This is the median of three runs of the submitted code in three
-fresh containers (1.699x, 1.898x, 1.948x), not the best of them.
+cold_launches, whole_launch). The row has no seed. This is the median of five runs of the submitted code in five
+fresh containers (1.705x, 1.810x, 1.818x, 1.846x, 1.850x), not the best of them.
 
-- whole sample: 3,191.1 at the base, 6,058.0 with the change, in rows/s
+- whole sample: 3,297.0 at the base, 5,993.4 with the change, in rows/s
 
-The same code on `mistral-small-4-tokenization-cpu16` went from 4,472,179.0 to 7,004,785.5 text-tokens/s (1.566x),
-again the median of three containers (1.560x, 1.566x, 1.661x). The other models' data-processing rows, one run each:
+The same code on `mistral-small-4-tokenization-cpu16` went from 3,718,775.4 to 6,128,709.8 text-tokens/s (1.648x),
+again the median of five containers (1.569x to 1.682x). The other models' data-processing rows, one run each:
 nemotron-3.5-lightning 1.905x, gemma4-26b-a4b 1.893x, muse-glimmer-30b 1.868x, qwen3-4b 1.773x, gpt-oss-20b 1.682x,
 inkling2-small 1.492x.
 
@@ -69,7 +69,7 @@ python scripts/benchmarks/reference/compare.py measure mistral-small-4-data-proc
 ```
 
 No GPU. Measured on Modal CPU containers (24 vCPU, 32 GB) in the competition image, with 16 CPUs pinned by the kit.
-The median launch took 43.0 s with the change and 61.3 s at `base_commit`. The full comparison is
+The median launch took 42.2 s with the change and 56.7 s at `base_commit`. The full comparison is
 `compare.py run mistral-small-4-data-processing-cpu16 --base <base_commit>`.
 
 ## What it builds on
