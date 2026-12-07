@@ -107,7 +107,10 @@ def test_prefix_is_exact_and_long_enough(pattern, needed, monkeypatch):
     # Small first pieces, so documents take several rounds.
     monkeypatch.setattr(line_prefix, "_FIRST_PIECE_CHARS_PER_TOKEN", 1)
     whole = tokenizer(_DOCUMENTS, add_special_tokens=False)["input_ids"]
-    prefixes = encode_line_prefixes(tokenizer, _DOCUMENTS, needed)
+    pieces = encode_line_prefixes(
+        lambda texts: tokenizer(texts, add_special_tokens=False)["input_ids"], _DOCUMENTS, needed
+    )
+    prefixes = [sum(text_pieces, []) for text_pieces in pieces]
     for full, prefix in zip(whole, prefixes, strict=True):
         assert prefix == full[: len(prefix)]
         assert len(prefix) >= min(needed, len(full))

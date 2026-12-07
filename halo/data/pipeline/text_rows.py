@@ -1,12 +1,14 @@
 """Text row processors: the per-row chat render and tokenization a coordinated map runs over a text corpus."""
 
 import functools
+import operator
+from array import array
 from collections.abc import Callable
 from typing import Any
 
 import numpy as np
 import pyarrow as pa
-from transformers import PreTrainedTokenizer
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.data.chat_render import (
     render_chat_template,
@@ -155,6 +157,23 @@ def build_chat_row_processor(
     return process_row
 
 
+def _batch_encoder(tokenizer: PreTrainedTokenizer) -> tuple[Callable[[list[str]], list], Callable[[Any], list[int]]]:
+    """Encodes a batch of texts without special tokens or truncation, and reads one result's ids. A stock fast tokenizer
+    whose backend neither truncates, pads nor changes its special-token split runs that call as the backend's
+    ``encode_batch``, whose Encodings hold their ids in Rust until a row reads them."""
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    # ``type``, not ``isinstance``: a proxy that reports the wrapped class encodes through its own ``__call__``.
+    if (
+        getattr(type(tokenizer), "_encode_plus", None) is PreTrainedTokenizerFast._encode_plus
+        and type(tokenizer).__call__ is PreTrainedTokenizerFast.__call__
+        and backend.truncation is None
+        and backend.padding is None
+        and backend.encode_special_tokens == tokenizer.split_special_tokens
+    ):
+        return functools.partial(backend.encode_batch, add_special_tokens=False), operator.attrgetter("ids")
+    return lambda texts: tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"], list
+
+
 def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -184,16 +203,27 @@ def build_text_batch_processor(
         texts = batch.get(text_field) or [None] * len(next(iter(batch.values())))
         kept = [i for i, text in enumerate(texts) if isinstance(text, str) and text]
         kept_texts = [texts[i] for i in kept]
+        encode, read_ids = _batch_encoder(tokenizer)
         if by_lines:
-            encoded = encode_line_prefixes(tokenizer, kept_texts, needed)
+            encoded = encode_line_prefixes(encode, kept_texts, needed)
         else:
-            encoded = tokenizer(kept_texts, add_special_tokens=False, truncation=False)["input_ids"] if kept else []
+            encoded = [[encoding] for encoding in encode(kept_texts)] if kept else []
         rejection = build_rejection_row()
-        rows = [rejection["input_ids"]] * len(texts)
-        for i, row_ids in zip(kept, encoded, strict=True):
-            rows[i] = [*row_ids[:cap], *eos]
-        ids = pa.array(rows, pa.list_(pa.int32()))
-        mask = np.ones(len(ids.values), dtype=np.int8)
+        pieces_by_row = dict(zip(kept, encoded, strict=True))
+        # Each row's ids go straight into one int32 buffer: the batch never holds a Python int per token at once.
+        values, offsets = array("i"), array("i", [0])
+        for i in range(len(texts)):
+            start = len(values)
+            for piece in pieces_by_row.get(i, ()):
+                values.fromlist(read_ids(piece))
+            if cap is not None:
+                del values[start + cap :]
+            values.fromlist(eos if i in pieces_by_row else rejection["input_ids"])
+            offsets.append(len(values))
+        ids = pa.ListArray.from_arrays(
+            pa.array(np.frombuffer(offsets, np.int32)), pa.array(np.frombuffer(values, np.int32))
+        )
+        mask = np.ones(len(values), dtype=np.int8)
         mask[ids.offsets.to_numpy()[np.setdiff1d(np.arange(len(texts)), kept)]] = rejection["attention_mask"][0]
         return pa.table({"input_ids": ids, "attention_mask": pa.ListArray.from_arrays(ids.offsets, pa.array(mask))})
 

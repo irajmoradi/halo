@@ -1,6 +1,7 @@
 """Encoding a document's leading lines only, as far as a consumer that keeps its first tokens reads."""
 
 import json
+from collections.abc import Callable, Sized
 
 from tokenizers.pre_tokenizers import PreTokenizer
 from transformers import PreTrainedTokenizer
@@ -84,24 +85,27 @@ def _line_start_at_or_after(text: str, position: int) -> int:
     return len(text)
 
 
-def encode_line_prefixes(tokenizer: PreTrainedTokenizer, texts: list[str], needed_tokens: int) -> list[list[int]]:
-    """Each text's ids as far as its first token-safe line start past ``needed_tokens`` tokens, or all of them: the
-    first ``needed_tokens`` ids equal the whole text's. Pieces end at line starts, so their ids concatenate to the
-    prefix's. Requires :func:`supports_line_prefix_encoding`."""
-    ids: list[list[int]] = [[] for _ in texts]
+def encode_line_prefixes(
+    encode: Callable[[list[str]], list[Sized]], texts: list[str], needed_tokens: int
+) -> list[list]:
+    """Each text's pieces as ``encode`` returns them, one sized by its token count per text of a batch, as far as the
+    text's first token-safe line start past ``needed_tokens`` tokens, or all of it. Pieces end at line starts, so their
+    ids concatenate to the prefix's, whose first ``needed_tokens`` equal the whole text's. Requires
+    :func:`supports_line_prefix_encoding`."""
+    pieces: list[list] = [[] for _ in texts]
+    counts = [0] * len(texts)
     ends = [0] * len(texts)
     pending = list(range(len(texts)))
     while pending:
-        pieces = []
+        batch = []
         for i in pending:
             text, start = texts[i], ends[i]
-            missing = needed_tokens - len(ids[i])
-            per_token = _PIECE_MARGIN * start / len(ids[i]) if start else _FIRST_PIECE_CHARS_PER_TOKEN
+            missing = needed_tokens - counts[i]
+            per_token = _PIECE_MARGIN * start / counts[i] if start else _FIRST_PIECE_CHARS_PER_TOKEN
             ends[i] = _line_start_at_or_after(text, start + int(missing * per_token) + 1)
-            pieces.append(text[start : ends[i]])
-        for i, piece_ids in zip(
-            pending, tokenizer(pieces, add_special_tokens=False, truncation=False)["input_ids"], strict=True
-        ):
-            ids[i].extend(piece_ids)
-        pending = [i for i in pending if len(ids[i]) < needed_tokens and ends[i] < len(texts[i])]
-    return ids
+            batch.append(text[start : ends[i]])
+        for i, piece in zip(pending, encode(batch), strict=True):
+            pieces[i].append(piece)
+            counts[i] += len(piece)
+        pending = [i for i in pending if counts[i] < needed_tokens and ends[i] < len(texts[i])]
+    return pieces
