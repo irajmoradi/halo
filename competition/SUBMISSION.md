@@ -15,14 +15,15 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Seven changes in `halo/data/pipeline/` speed up the packed raw-text bake of `prepare_dataset.py`. The baked rows stay
+Ten changes in `halo/data/pipeline/` and the prepare tool speed up the packed raw-text bake of `prepare_dataset.py`. The baked rows stay
 bit-identical, both `input_ids` and `seq_lengths`.
 
 1. Raw text is encoded a batch per tokenizer call (`build_text_batch_processor`). Before, each document had its own
    call. The batched Rust encode uses fewer CPU-seconds per token.
-2. The batch processor returns an Arrow table of int32 ids and an int8 mask, the types `datasets` stores, built
-   by pyarrow from the encoded ids. Before, it built a Python list per row, which `datasets` then scanned and
-   converted back to Arrow.
+2. The batch processor returns an Arrow table of int32 ids and an int8 mask, the types `datasets` stores. Before, it
+   built a Python list per row, which `datasets` then scanned and converted back to Arrow. A stock fast tokenizer is
+   called through its backend's `encode_batch`, and each encoding's ids go straight into one int32 buffer, so a
+   batch never holds a Python int per token at once.
 3. Under the fork start method, map workers read the map callable from memory by its cache key. Before, every worker
    unpickled the captured tokenizer before its first batch. A gigatoken proxy rebuilds its Rust backend in the child.
 4. `tokenize_dataset` opts in to dealing its rows to the map workers round-robin, every 1024th row from each start
@@ -46,21 +47,28 @@ bit-identical, both `input_ids` and `seq_lengths`.
    over a grid of line ends and openers, and refuses normalizers, BPE dropout and added tokens that strip whitespace
    or hold a newline. The tokenize stage on its own, which the tokenization row measures, still encodes whole
    documents.
+8. A dealt map under the fork start method maps its shards in a fork tree: each process forks half the shards it
+   holds to a child, then maps its own, and writes exactly the shard file `datasets`' multi-worker map writes. That
+   map then loads the files, so its pool's serial forks, its Manager and its wait for worker teardown leave the
+   critical path. Tree processes behave like the pool's workers, and a failing shard raises its own exception.
+9. The map cache key hashes the tokenizer backend's serialized state without a JSON round trip of all of it.
+10. The prepare tool freezes its import-time objects out of the garbage collector, so no full collection in the
+    bake or its forked workers rescans them.
 
 ## Result
 
-Rows per second over the row's pinned 100,000-document FineWeb-Edu sample, 16 map workers on 16 pinned CPUs: 3,297.0
-at `base_commit` and 5,993.4 with the change, 1.818x, outside the noise margin of 7.9%. Both sides ran in one Modal
+Rows per second over the row's pinned 100,000-document FineWeb-Edu sample, 16 map workers on 16 pinned CPUs: 3,192.8
+at `base_commit` and 6,437.9 with the change, 2.016x, outside the noise margin of 9.8%. Both sides ran in one Modal
 CPU container, 3 interleaved repeats each after a warm-up launch, and every check passed (inputs, batch_digests,
 cold_launches, whole_launch). The row has no seed. This is the median of five runs of the submitted code in five
-fresh containers (1.705x, 1.810x, 1.818x, 1.846x, 1.850x), not the best of them.
+fresh containers (1.970x, 2.010x, 2.016x, 2.050x, 2.342x), not the best of them.
 
-- whole sample: 3,297.0 at the base, 5,993.4 with the change, in rows/s
+- whole sample: 3,192.8 at the base, 6,437.9 with the change, in rows/s
 
-The same code on `mistral-small-4-tokenization-cpu16` went from 3,718,775.4 to 6,128,709.8 text-tokens/s (1.648x),
-again the median of five containers (1.569x to 1.682x). The other models' data-processing rows, one run each:
-nemotron-3.5-lightning 1.905x, gemma4-26b-a4b 1.893x, muse-glimmer-30b 1.868x, qwen3-4b 1.773x, gpt-oss-20b 1.682x,
-inkling2-small 1.492x.
+The same code on `mistral-small-4-tokenization-cpu16` went from 3,641,246.4 to 6,397,181.2 text-tokens/s (1.757x),
+again the median of five containers (1.687x to 1.820x). The other models' data-processing rows, one run each:
+nemotron-3.5-lightning 2.597x, gemma4-26b-a4b 2.291x, inkling2-small 2.248x, gpt-oss-20b 2.097x, muse-glimmer-30b
+2.004x, qwen3-4b 1.770x.
 
 ## How to reproduce
 
@@ -69,7 +77,7 @@ python scripts/benchmarks/reference/compare.py measure mistral-small-4-data-proc
 ```
 
 No GPU. Measured on Modal CPU containers (24 vCPU, 32 GB) in the competition image, with 16 CPUs pinned by the kit.
-The median launch took 42.2 s with the change and 56.7 s at `base_commit`. The full comparison is
+The median launch took 40.2 s with the change and 59.2 s at `base_commit`. The full comparison is
 `compare.py run mistral-small-4-data-processing-cpu16 --base <base_commit>`.
 
 ## What it builds on
@@ -86,8 +94,12 @@ Nothing.
 - Line-prefix encoding needs a byte-level BPE whose pre-tokenizer passes the gate; other tokenizers encode whole
   documents as before.
 - Under the spawn start method, workers still receive the pickled callable, once per map.
+- The fork tree runs only for a dealt map under the fork start method, when no shard set of that map is cached and
+  SIGCHLD is not ignored; otherwise `datasets`' pool maps as before.
+- The direct `encode_batch` call covers a stock fast tokenizer whose backend neither truncates, pads nor splits
+  special tokens differently; gigatoken and custom tokenizers keep their own call.
 - Measured on Modal CPU containers only, not on the judges' node. A profile of the base put about 85% of a map
-  worker's time in the Rust encode itself, which none of these changes touches.
+  worker's time in the Rust encode itself, which none of these changes speeds up.
 
 ## Acknowledgment
 
