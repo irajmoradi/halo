@@ -1,6 +1,7 @@
 """Text row processors: the per-row chat render and tokenization a coordinated map runs over a text corpus."""
 
 import functools
+import logging
 import operator
 from array import array
 from collections.abc import Callable
@@ -25,6 +26,8 @@ from halo.data.conversation import (
 from halo.data.pipeline.line_prefix import encode_line_prefixes, supports_line_prefix_encoding
 from halo.data.pipeline.rejected_rows import build_rejection_row
 from halo.models.introspection.context_window import is_bounded_length
+
+logger = logging.getLogger(__name__)
 
 _TEXT_RENDER_KNOBS = (
     "conversation_field",
@@ -182,13 +185,11 @@ def build_text_batch_processor(
     truncate: bool = True,
     read_tokens: int | None = None,
 ) -> Callable[[dict[str, list]], pa.Table]:
-    """Batched map for raw-text (pretraining) documents, one tokenizer call per batch: a trailing EOS per document so
-    packing keeps boundaries, the typed rejection row for empty text. ``truncate=False`` when packing leaves the
-    overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it). Returns an Arrow table of int32 ids and an
-    int8 mask, the types ``datasets`` stores these columns as; a returned table replaces the batch rather than
-    merging into it, so a map over it removes every input column. ``read_tokens``, for a consumer that reads only each
-    row's first tokens (``bfd`` packing), lets a longer document stop at a line start past them, where the tokenizer
-    supports it: the ids read stay the same."""
+    """Batched map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the
+    typed rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy
+    (``bfd_split`` keeps it, ``bfd`` drops it); ``read_tokens``, for a consumer that reads only each row's first tokens
+    (``bfd``), lets a longer document stop at a line start past them where the tokenizer allows. Returns the int32 ids
+    and int8 mask ``datasets`` stores, as an Arrow table that replaces the batch: a map removes every input column."""
     eos_id = tokenizer.eos_token_id
     add_eos = append_eos and eos_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
@@ -197,6 +198,8 @@ def build_text_batch_processor(
         raise ValueError(f"max_length={max_length} leaves no room for a token; it must be at least 1.")
     needed = cap if cap is not None else read_tokens
     by_lines = needed is not None and supports_line_prefix_encoding(tokenizer)
+    if needed is not None and not by_lines:
+        logger.info("The tokenizer encodes whole documents: its pre-tokenizer does not split at every line start.")
     eos = [eos_id] if add_eos else []
 
     def process_batch(batch: dict[str, list]) -> pa.Table:

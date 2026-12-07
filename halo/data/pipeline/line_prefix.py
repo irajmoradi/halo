@@ -56,9 +56,8 @@ def _is_split_at_every_line_start(pre_tokenizer: PreTokenizer) -> bool:
 def supports_line_prefix_encoding(tokenizer: PreTrainedTokenizer) -> bool:
     """Whether a line start that follows a newline and opens neither whitespace nor ``/`` always begins a new token:
     true of the GPT-style byte-level BPE splits (o200k, cl100k, Tekken), whose regexes end a match at a newline run
-    and never open a word with one; the pre-tokenizer must split every line end and opener of a fixed grid there. A
-    normalizer, BPE dropout, or an added token that strips leading whitespace or holds a newline could join the two
-    sides, so any of them rules it out."""
+    and never open a word with one. A normalizer, BPE dropout, or an added token that strips leading whitespace or
+    holds a newline could join the two sides, so any of them rules it out."""
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is None or backend.normalizer is not None or backend.pre_tokenizer is None:
         return False
@@ -66,12 +65,11 @@ def supports_line_prefix_encoding(tokenizer: PreTrainedTokenizer) -> bool:
         return False
     if any(token.lstrip or "\n" in token.content for token in tokenizer.added_tokens_decoder.values()):
         return False
-    pre_tokenizer = backend.pre_tokenizer
     try:
-        state = json.loads(pre_tokenizer.__getstate__())
+        state = json.loads(backend.pre_tokenizer.__getstate__())
     except Exception:  # A custom Python pre-tokenizer has no serialized form.
         return False
-    return _is_line_split_pre_tokenizer(state) and _is_split_at_every_line_start(pre_tokenizer)
+    return _is_line_split_pre_tokenizer(state) and _is_split_at_every_line_start(backend.pre_tokenizer)
 
 
 def _line_start_at_or_after(text: str, position: int) -> int:

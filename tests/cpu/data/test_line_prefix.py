@@ -2,6 +2,7 @@
 """Line-prefix encoding: a document cut at a token-safe line start encodes to an exact prefix of its whole encoding,
 the gate refuses tokenizers whose split could join a line to the next, and a bfd bake packs the same rows."""
 
+import logging
 import random
 
 import pytest
@@ -129,6 +130,16 @@ def test_processor_rows_keep_the_tokens_read(truncate, read_tokens, monkeypatch)
         assert (len(cut_ids) >= 24) == (len(whole_ids) >= 24)
     if truncate:
         assert cut.equals(whole)
+
+
+def test_processor_says_when_it_encodes_whole_documents(caplog):
+    with caplog.at_level(logging.INFO, logger="halo.data.pipeline.text_rows"):
+        build_text_batch_processor(_byte_level_tokenizer(_LOOKAHEAD_FIRST), max_length=24)
+        assert "encodes whole documents" in caplog.text
+        caplog.clear()
+        build_text_batch_processor(_byte_level_tokenizer(), max_length=24)
+        build_text_batch_processor(_byte_level_tokenizer(_LOOKAHEAD_FIRST), max_length=24, truncate=False)
+    assert "encodes whole documents" not in caplog.text
 
 
 def _left_truncating(tokenizer):

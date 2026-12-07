@@ -287,8 +287,7 @@ def bake(
 def run_dataset_preparation(args: PrepareDatasetArguments, config: PreprocessingConfig) -> None:
     """Refused under a multi-process launch and while another run bakes the same output; a dry run stops after the
     summary. The destination is checked before the input loads; a local output is baked beside it and swapped in."""
-    # The objects alive by now (the imports') live as long as the process: frozen, no full collection of the bake's
-    # or its forked map workers' rescans them.
+    # The import-time objects outlive the bake: frozen, no full collection here or in a forked map worker rescans them.
     gc.freeze()
     state = PartialState()
     if state.num_processes > 1:
