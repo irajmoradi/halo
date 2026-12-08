@@ -55,18 +55,22 @@ def _is_split_at_every_line_start(pre_tokenizer: PreTokenizer) -> bool:
     return True
 
 
-def _is_newline_free_literal(state: dict | None, kind: str) -> bool:
-    """None, or ``kind`` steps, sequences of them included, each matching a non-empty literal string, and writing a
-    non-empty one, that holds no newline: neither joins a line end to the next line nor moves a newline onto it."""
-    if state is None:
-        return True
+def _is_newline_free_replace(state: dict) -> bool:
+    """Replace steps, sequences of them included, each rewriting a non-empty literal to a non-empty one, neither
+    holding a newline: none joins a line end to the next line or moves a newline onto it."""
     if state["type"] == "Sequence":
-        steps = state["normalizers"] if kind == "Replace" else state["pretokenizers"]
-        return all(_is_newline_free_literal(step, kind) for step in steps)
-    if state["type"] != kind:
+        return all(map(_is_newline_free_replace, state["normalizers"]))
+    if state["type"] != "Replace":
         return False
-    literals = [state["pattern"].get("String"), *([state["content"]] if kind == "Replace" else [])]
-    return all(literal and "\n" not in literal for literal in literals)
+    return all(literal and "\n" not in literal for literal in (state["pattern"].get("String"), state["content"]))
+
+
+def _is_newline_free_split(state: dict) -> bool:
+    """Split steps, sequences of them included, each at a non-empty literal holding no newline."""
+    if state["type"] == "Sequence":
+        return all(map(_is_newline_free_split, state["pretokenizers"]))
+    literal = state["pattern"].get("String") if state["type"] == "Split" else None
+    return bool(literal) and "\n" not in literal
 
 
 def _is_bpe_merging_nothing_onto_a_newline(backend: Tokenizer) -> bool:
@@ -86,7 +90,7 @@ def supports_line_prefix_encoding(tokenizer: PreTrainedTokenizer) -> bool:
     and never open a word with one; the pre-tokenizer must split every line end and opener of a fixed grid there.
     True too of a SentencePiece-style BPE (Gemma) that rewrites and splits only at newline-free literals and merges
     nothing onto a newline, so the line either side of the start encodes apart. Any other normalizer, BPE dropout, or
-    an added token that strips leading whitespace or holds a newline could join the two sides, so rules it out."""
+    an added token that strips leading whitespace or holds a newline could join the two sides, so each rules it out."""
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is None or getattr(backend.model, "dropout", None) is not None:
         return False
@@ -100,8 +104,8 @@ def supports_line_prefix_encoding(tokenizer: PreTrainedTokenizer) -> bool:
     if normalizer is None and pre_tokenizer is not None and _is_line_split_pre_tokenizer(pre_tokenizer):
         return _is_split_at_every_line_start(backend.pre_tokenizer)
     return (
-        _is_newline_free_literal(normalizer, "Replace")
-        and _is_newline_free_literal(pre_tokenizer, "Split")
+        (normalizer is None or _is_newline_free_replace(normalizer))
+        and (pre_tokenizer is None or _is_newline_free_split(pre_tokenizer))
         and _is_bpe_merging_nothing_onto_a_newline(backend)
     )
 
