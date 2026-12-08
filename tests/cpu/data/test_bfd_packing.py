@@ -83,9 +83,15 @@ def test_iter_packed_bfd_refuses_columns_of_other_lengths():
         _packed(uneven, 8, 4)
 
 
-def test_iter_packed_bfd_refuses_an_unknown_overflow():
+def test_iter_packed_bfd_refuses_an_unknown_overflow_and_a_seq_length_below_one_as_trl_does():
+    documents = _documents(0, 4, 8)
     with pytest.raises(ValueError, match="on_seq_length_overflow"):
-        _packed(_documents(0, 4, 8), 8, 4, overflow="wrap")
+        _packed(documents, 8, 4, overflow="wrap")
+    for overflow, error in (("truncate", AssertionError), ("split", IndexError)):
+        with pytest.raises(error):
+            _batch_by_batch(documents, np.arange(4), 0, 4, overflow)
+        with pytest.raises(error, match="seq_length of at least 1, got 0"):
+            _packed(documents, 0, 4, overflow=overflow)
 
 
 def test_iter_packed_bfd_yields_whole_batches_under_its_token_budget():

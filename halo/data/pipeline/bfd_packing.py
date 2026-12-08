@@ -91,11 +91,15 @@ def iter_packed_bfd(
 ) -> Iterator[pa.Table]:
     """TRL's ``_pack_bfd`` of each ``batch_rows`` run of ``table``'s rows at ``positions`` (all, without), as tables of
     whole batches of about ``group_tokens`` tokens or ``group_fragments`` fragments. Raises TypeError for a non-list
-    column, ValueError for no column, columns of unequal lengths or an unknown ``on_seq_length_overflow``."""
+    column, ValueError for no column, columns of unequal lengths or an unknown ``on_seq_length_overflow``, and for a
+    ``seq_length`` below 1 TRL's types: IndexError when splitting, else AssertionError."""
     if on_seq_length_overflow not in ("truncate", "split"):
         raise ValueError(f"Invalid `on_seq_length_overflow`: {on_seq_length_overflow}. Use 'truncate' or 'split'.")
     columns = table.columns
     table_lengths = _require_packable(columns)
+    if seq_length < 1:
+        error = IndexError if on_seq_length_overflow == "split" else AssertionError
+        raise error(f"Packing needs a seq_length of at least 1, got {seq_length}.")
     rows = np.arange(len(table)) if positions is None else np.asarray(positions, dtype=np.int64)
     sources = [_row_values(column) for column in columns]
     large = pa.types.is_large_list(columns[0].type)
