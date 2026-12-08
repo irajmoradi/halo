@@ -1,8 +1,10 @@
 """``load_input_beside`` hands back the split set an in-process load returns and raises when its loading process
 fails or dies."""
 
+import logging
 import os
 import signal
+import sys
 import types
 
 import multiprocess
@@ -79,6 +81,27 @@ def test_an_eof_error_of_the_other_load_is_raised_as_it_is(monkeypatch):
     monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", lambda _args: "dataset")
     with pytest.raises(EOFError, match="tokenizer file ended early"):
         prepare_dataset_tool.load_input_beside(types.SimpleNamespace(input="in", test_size=None), _truncated)
+
+
+def test_the_records_the_loading_process_logs_are_logged_here_once(monkeypatch, caplog, capfd):
+    """caplog sees what the forked load logs, and a stream handler both processes hold writes it once."""
+
+    def _logging_load(_args):
+        prepare_dataset_tool.logger.info("Loading dataset from %s", "in")
+        return "dataset"
+
+    monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", _logging_load)
+    stream = logging.StreamHandler(sys.stderr)
+    logging.root.addHandler(stream)
+    try:
+        with caplog.at_level(logging.INFO):
+            loaded = prepare_dataset_tool.load_input_beside(types.SimpleNamespace(input="in"), lambda: None)
+    finally:
+        logging.root.removeHandler(stream)
+    assert loaded == (None, "dataset")
+    logged = [record.getMessage() for record in caplog.records if record.name == prepare_dataset_tool.__name__]
+    assert logged == ["Loading dataset from in"]
+    assert capfd.readouterr().err.count("Loading dataset from in") == 1
 
 
 @pytest.fixture

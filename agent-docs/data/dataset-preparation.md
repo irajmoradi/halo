@@ -296,7 +296,7 @@ Other tokenizers, and the tokenize stage on its own, encode whole documents.
 
 Under the fork start method the tool loads the input dataset in a forked process while it loads the tokenizer. That
 process sends the prepared dataset back as the paths of its cache files. A load that fails prints its traceback there
-and raises in the tool.
+and raises in the tool. That process's log records go back with the dataset for the tool to log; it writes none itself.
 
 `bfd` and `bfd_split` pack in-process (`halo/data/pipeline/bfd_packing.py`): bins come from row lengths alone, picked
 batch by batch as TRL's segment tree picks them, so the artifact holds the same rows. `wrapped` packs on the

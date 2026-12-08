@@ -5,7 +5,9 @@ import contextlib
 import gc
 import hashlib
 import logging
+import logging.handlers
 import os
+import queue
 import shutil
 import sys
 import traceback
@@ -157,17 +159,21 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
 
 
 def _send_input_dataset(args: PrepareDatasetArguments, sender: multiprocess.connection.Connection) -> None:
+    records = queue.SimpleQueue()
+    # Picklable copies, sent for the parent to log: an inherited handler would write each one a second time.
+    logging.root.handlers = [logging.handlers.QueueHandler(records)]
     try:
-        sender.send(load_input_dataset(args))
+        result = load_input_dataset(args)
     except BaseException as error:
         traceback.print_exc()  # the pickle sent back drops the traceback and the chained cause
-        sender.send(resolve_picklable_error(error))
+        result = resolve_picklable_error(error)
+    sender.send(([records.get() for _ in range(records.qsize())], result))
 
 
 def load_input_beside(args: PrepareDatasetArguments, load_other: Callable[[], Any]) -> tuple[Any, DatasetDict]:
     """``(load_other(), load_input_dataset(args))``, the input loaded at once in a forked process that sends it back
     (one after the other without :func:`supports_forked_children`). Raises what either load raises, or a
-    ``RuntimeError`` when the loading process dies before it sends the input."""
+    ``RuntimeError`` when the loading process dies before it sends the input; its log records are replayed here."""
     if not supports_forked_children():
         return load_other(), load_input_dataset(args)
     context = multiprocess.get_context("fork")
@@ -178,7 +184,7 @@ def load_input_beside(args: PrepareDatasetArguments, load_other: Callable[[], An
     try:
         other = load_other()
         try:
-            dataset = receiver.recv()
+            records, dataset = receiver.recv()
         except EOFError:
             child.join()
             raise RuntimeError(
@@ -190,6 +196,8 @@ def load_input_beside(args: PrepareDatasetArguments, load_other: Callable[[], An
     finally:
         child.join()
         receiver.close()
+    for record in records:
+        logging.getLogger(record.name).handle(record)
     if isinstance(dataset, BaseException):
         raise dataset
     return other, dataset
