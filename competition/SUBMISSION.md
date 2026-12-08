@@ -71,9 +71,10 @@ containers (2.433x, 2.459x, 2.505x, 2.525x, 2.670x), not the best of them.
 
 - whole sample: 3,391.1 at the base, 8,494.7 with the change, in rows/s
 
-The code is the same as the opt-mistral entry's. On `mistral-small-4-data-processing-cpu16` it ran 2.160x and on
-`mistral-small-4-tokenization-cpu16` 1.751x, and on `gemma4-26b-a4b-data-processing-cpu16` 2.505x, each the median of
-five containers.
+The code is the same as the opt-mistral entry's. Gemma 4's tokenizer takes the SentencePiece-style route of the
+line-prefix gate (change 7), which alone ran 1.107x, 1.113x and 1.002x against the previous final in the same
+container. On `mistral-small-4-data-processing-cpu16` the code ran 2.160x and on `mistral-small-4-tokenization-cpu16`
+1.751x, each the median of five containers.
 
 ## How to reproduce
 
