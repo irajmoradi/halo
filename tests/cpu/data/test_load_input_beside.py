@@ -1,0 +1,40 @@
+"""``load_input_beside`` hands back the split set an in-process load returns and raises when its loading process
+fails or dies."""
+
+import os
+import types
+
+import pytest
+from datasets import Dataset
+
+from halo.data.preprocessed import prepare_dataset_tool
+
+
+def test_the_input_loaded_beside_is_the_one_loaded_in_process(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    source = tmp_path / "raw.parquet"
+    Dataset.from_dict({"text": ["a", "bb", "ccc"]}).to_parquet(source)
+    args = types.SimpleNamespace(input=str(source), test_size=None)
+
+    other, beside = prepare_dataset_tool.load_input_beside(args, lambda: "tokenizer")
+    in_process = prepare_dataset_tool.load_input_dataset(args)
+
+    assert other == "tokenizer"
+    assert beside["train"]._fingerprint == in_process["train"]._fingerprint
+    assert beside["train"].cache_files == in_process["train"].cache_files
+    assert beside["train"]["text"] == ["a", "bb", "ccc"]
+
+
+def test_a_failed_or_dead_loading_process_raises(monkeypatch):
+    args = types.SimpleNamespace(input="in", test_size=None)
+
+    def _refuse(_args):
+        raise FileNotFoundError("no such input")
+
+    monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", _refuse)
+    with pytest.raises(FileNotFoundError, match="no such input"):
+        prepare_dataset_tool.load_input_beside(args, lambda: None)
+
+    monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", lambda _args: os._exit(3))
+    with pytest.raises(RuntimeError, match="exited with code 3"):
+        prepare_dataset_tool.load_input_beside(args, lambda: None)

@@ -2,14 +2,18 @@
 arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
 import contextlib
+import functools
 import gc
 import hashlib
 import logging
 import os
 import shutil
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
+import multiprocess
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
 from filelock import FileLock, Timeout
@@ -144,6 +148,43 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
             logger.info(f"    columns: {ds.column_names}")
 
     return dataset
+
+
+def _send_input_dataset(args: PrepareDatasetArguments, sender: Any) -> None:
+    try:
+        sender.send(load_input_dataset(args))
+    except BaseException as error:
+        sender.send(error)
+
+
+def load_input_beside(args: PrepareDatasetArguments, load_other: Callable[[], Any]) -> tuple[Any, DatasetDict]:
+    """``load_other()`` and :func:`load_input_dataset`'s split set, loaded at once: the input in a forked process that
+    sends it back, a prepared dataset pickling as the paths of its cache files. Each load keeps one core busy for
+    seconds; one after the other where fork is unavailable."""
+    if "fork" not in multiprocess.get_all_start_methods():
+        return load_other(), load_input_dataset(args)
+    context = multiprocess.get_context("fork")
+    receiver, sender = context.Pipe(duplex=False)
+    child = context.Process(target=_send_input_dataset, args=(args, sender), daemon=True)
+    child.start()
+    sender.close()
+    try:
+        other = load_other()
+        dataset = receiver.recv()
+    except EOFError:
+        child.join()
+        raise RuntimeError(
+            f"The process loading {args.input} exited with code {child.exitcode} before sending it back."
+        ) from None
+    except BaseException:
+        child.kill()
+        raise
+    finally:
+        child.join()
+        receiver.close()
+    if isinstance(dataset, BaseException):
+        raise dataset
+    return other, dataset
 
 
 def require_declared_columns(dataset: DatasetDict, config: PreprocessingConfig, source: str) -> None:
@@ -347,8 +388,9 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
+        tokenizer_or_processor, dataset = load_input_beside(
+            args, functools.partial(load_vlm_processor if config.is_vlm else load_tokenizer, config)
+        )
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)
