@@ -103,8 +103,9 @@ def resolve_barrier_table(tokenizer: PreTrainedTokenizer) -> BarrierTable | None
     separator = next((chr(code) for code in range(1, 0x20) if chr(code) in vocab and not in_longer[code]), None)
     if separator is None:
         return None
-    added = [token.content for token in tokenizer.added_tokens_decoder.values()]
-    whole = "|".join(re.escape(text) for text in (*added, separator))
+    added = [token.content for token in tokenizer.added_tokens_decoder.values() if token.content]
+    # Code point escapes, which Arrow's RE2 reads for any character.
+    whole = "|".join("".join(f"\\x{{{ord(char):x}}}" for char in text) for text in (*added, separator))
     return BarrierTable(_build_cuts(codes, lengths), separator, vocab[separator], whole)
 
 
