@@ -210,6 +210,16 @@ def test_processor_says_when_it_encodes_whole_documents(caplog):
     assert "encodes whole documents" not in caplog.text
 
 
+@pytest.mark.parametrize("max_length", [-3, 0])
+def test_processor_rows_under_a_cap_below_one_drop_tokens_from_the_end(max_length):
+    tokenizer = _byte_level_tokenizer()
+    texts = _DOCUMENTS[:40]
+    rows = build_text_batch_processor(tokenizer, max_length=max_length)({"text": texts})
+    whole = tokenizer(texts, add_special_tokens=False)["input_ids"]
+    expected = [[*ids[: max_length - 1], tokenizer.eos_token_id] for ids in whole]
+    assert rows["input_ids"].to_pylist() == expected
+
+
 def _left_truncating(tokenizer):
     tokenizer.backend_tokenizer.enable_truncation(5)
 

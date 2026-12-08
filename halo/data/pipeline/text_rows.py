@@ -210,11 +210,11 @@ def build_text_batch_processor(
     add_eos = append_eos and eos_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = (max_length - 1 if add_eos else max_length) if truncate else None
-    if cap is not None and cap < 0:
-        raise ValueError(f"max_length={max_length} leaves no room for a token; it must be at least 1.")
     needed = cap if cap is not None else read_tokens
-    by_lines = needed is not None and supports_line_prefix_encoding(tokenizer)
-    if needed is not None and not by_lines:
+    # A negative cap cuts from the end, as a list slice does, so it needs every token.
+    reads_prefix = needed is not None and needed >= 0
+    by_lines = reads_prefix and supports_line_prefix_encoding(tokenizer)
+    if reads_prefix and not by_lines:
         logger.info("The tokenizer encodes whole documents: supports_line_prefix_encoding refuses it.")
     eos = [eos_id] if add_eos else []
 
@@ -236,7 +236,7 @@ def build_text_batch_processor(
             for piece in pieces_by_row.get(i, ()):
                 values.fromlist(read_ids(piece))
             if cap is not None:
-                del values[start + cap :]
+                del values[start + cap if cap >= 0 else max(start, len(values) + cap) :]
             values.fromlist(eos if i in pieces_by_row else rejection["input_ids"])
             offsets.append(len(values))
         ids = pa.ListArray.from_arrays(

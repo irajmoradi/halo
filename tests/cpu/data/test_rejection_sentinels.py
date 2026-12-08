@@ -385,7 +385,7 @@ def _reference_text_rows(tokenizer, texts, max_length, append_eos, truncate):
     return rows
 
 
-@pytest.mark.parametrize("max_length", [1, 2, 5, 64])
+@pytest.mark.parametrize("max_length", [-5, 0, 1, 2, 5, 64])
 @pytest.mark.parametrize(("truncate", "append_eos"), [(False, True), (True, True), (True, False), (False, False)])
 def test_text_batch_processor_matches_the_rows_one_document_at_a_time(max_length, truncate, append_eos):
     texts = ["", "a", "one two three four five six", None, "   ", " ".join(f"w{i}" for i in range(40)), "x y"] * 3
@@ -394,11 +394,6 @@ def test_text_batch_processor_matches_the_rows_one_document_at_a_time(max_length
     )
     expected = _reference_text_rows(_WordTokenizer(), texts, max_length, append_eos, truncate)
     assert process({"text": texts}).to_pydict() == expected
-
-
-def test_text_batch_processor_refuses_a_max_length_with_no_room():
-    with pytest.raises(ValueError, match="at least 1"):
-        build_text_batch_processor(_WordTokenizer(), max_length=0)
 
 
 def test_text_batch_processor_writes_the_types_datasets_stores_for_token_lists():
