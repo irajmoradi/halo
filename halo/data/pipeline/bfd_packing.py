@@ -16,6 +16,9 @@ import pyarrow.compute as pc
 # Packed tokens per yielded table, at whole TRL batches: bounds the memory a pack holds and keeps each table's list
 # offsets far from int32's limit.
 PACK_GROUP_TOKENS = 1 << 26
+# Fragments per yielded table, at whole TRL batches: a group holds Python objects per fragment, so a split pack at a
+# short ``seq_length`` reaches this bound long before the token budget.
+PACK_GROUP_FRAGMENTS = 1 << 18
 
 
 def _best_fit_bins(lengths: np.ndarray, ids: np.ndarray, seq_length: int) -> tuple[list[list[int]], list[int]]:
@@ -95,28 +98,27 @@ def iter_packed_bfd(
     positions: np.ndarray | None = None,
     on_seq_length_overflow: Literal["truncate", "split"] = "truncate",
     group_tokens: int = PACK_GROUP_TOKENS,
+    group_fragments: int = PACK_GROUP_FRAGMENTS,
 ) -> Iterator[pa.Table]:
     """TRL's ``_pack_bfd`` of each ``batch_rows`` run of rows in turn, the rows being ``table``'s at ``positions``
     (all of them, in order, without): tables whose rows, concatenated, are the batches' packed rows in order, each
-    table whole batches holding about ``group_tokens`` tokens. Raises TypeError for a column of non-lists and
-    ValueError for no column, columns of unequal lengths or an unknown ``on_seq_length_overflow``."""
+    table whole batches holding about ``group_tokens`` tokens or ``group_fragments`` fragments. Raises TypeError for a
+    column of non-lists and ValueError for no column, columns of unequal lengths or an unknown
+    ``on_seq_length_overflow``."""
     if on_seq_length_overflow not in ("truncate", "split"):
         raise ValueError(f"Invalid `on_seq_length_overflow`: {on_seq_length_overflow}. Use 'truncate' or 'split'.")
     columns = table.columns
     table_lengths = _require_packable(columns)
     rows = np.arange(len(table)) if positions is None else np.asarray(positions, dtype=np.int64)
-    fragment_rows, fragment_starts, fragment_lengths = _fragments(
-        table_lengths[rows], seq_length, on_seq_length_overflow
-    )
     sources = [_row_values(column) for column in columns]
     large = pa.types.is_large_list(columns[0].type)
     list_type = pa.LargeListArray if large else pa.ListArray
     offset_type = np.int64 if large else np.int32
 
-    def packed_group(order: list[int], totals: list[int], sizes: list[int]) -> pa.Table:
-        picked = np.asarray(order, dtype=np.int64)
-        source_rows = rows[fragment_rows[picked]]
-        lengths = fragment_lengths[picked]
+    def packed_group(
+        fragments: list[tuple[np.ndarray, np.ndarray, np.ndarray]], totals: list[int], sizes: list[int]
+    ) -> pa.Table:
+        source_rows, starts, lengths = (np.concatenate(part) for part in zip(*fragments, strict=True))
         offsets = pa.array(np.cumsum([0, *totals]).astype(offset_type))
         packed = []
         for values, chunk_of_row, first_value in sources:
@@ -124,7 +126,7 @@ def iter_packed_bfd(
                 values[chunk].slice(first, length)
                 for chunk, first, length in zip(
                     chunk_of_row[source_rows].tolist(),
-                    (first_value[source_rows] + fragment_starts[picked]).tolist(),
+                    (first_value[source_rows] + starts).tolist(),
                     lengths.tolist(),
                     strict=True,
                 )
@@ -135,21 +137,27 @@ def iter_packed_bfd(
         )
         return pa.Table.from_arrays([*packed, seq_lengths], names=[*table.column_names, "seq_lengths"])
 
-    order: list[int] = []
+    # Each batch's fragments, in bin order, as (source row, first token, length) arrays: a group holds only its own.
+    fragments: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
     totals: list[int] = []
     sizes: list[int] = []
-    held = 0
-    batch_edges = np.searchsorted(fragment_rows, np.arange(0, len(rows) + batch_rows, batch_rows))
-    for begin, end in zip(batch_edges[:-1], batch_edges[1:], strict=True):
+    held = held_fragments = 0
+    for begin in range(0, len(rows), batch_rows):
+        batch = rows[begin : begin + batch_rows]
+        fragment_rows, fragment_starts, fragment_lengths = _fragments(
+            table_lengths[batch], seq_length, on_seq_length_overflow
+        )
         # TRL's stable sort, longest first: equal lengths keep their order in the batch.
-        by_length = np.argsort(-fragment_lengths[begin:end], kind="stable")
-        bins, bin_totals = _best_fit_bins(fragment_lengths[begin:end][by_length], by_length, seq_length)
-        order.extend(begin + member for members in bins for member in members)
+        by_length = np.argsort(-fragment_lengths, kind="stable")
+        bins, bin_totals = _best_fit_bins(fragment_lengths[by_length], by_length, seq_length)
+        order = np.fromiter((member for members in bins for member in members), np.int64, len(fragment_rows))
+        fragments.append((batch[fragment_rows[order]], fragment_starts[order], fragment_lengths[order]))
         totals.extend(bin_totals)
         sizes.extend(map(len, bins))
         held += sum(bin_totals)
-        if held >= group_tokens:
-            yield packed_group(order, totals, sizes)
-            order, totals, sizes, held = [], [], [], 0
+        held_fragments += len(order)
+        if held >= group_tokens or held_fragments >= group_fragments:
+            yield packed_group(fragments, totals, sizes)
+            fragments, totals, sizes, held, held_fragments = [], [], [], 0, 0
     if totals:
-        yield packed_group(order, totals, sizes)
+        yield packed_group(fragments, totals, sizes)

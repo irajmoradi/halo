@@ -98,6 +98,18 @@ def test_iter_packed_bfd_yields_whole_batches_under_its_token_budget():
     assert pa.concat_tables(groups).combine_chunks().equals(expected.combine_chunks())
 
 
+def test_iter_packed_bfd_yields_whole_batches_under_its_fragment_budget():
+    """A split pack at a short seq_length cuts many fragments per token, so groups end at batch edges once they hold
+    the fragment budget, and the rows match one group's."""
+    documents = _documents(9, 2000, 200)
+    groups = list(iter_packed_bfd(documents, 2, 100, on_seq_length_overflow="split", group_fragments=10_000))
+    whole = list(iter_packed_bfd(documents, 2, 100, on_seq_length_overflow="split", group_fragments=1 << 40))
+    assert len(whole) == 1
+    assert len(groups) > 2
+    assert all(len(pc.list_flatten(group["seq_lengths"])) < 10_000 + 100 * 100 for group in groups)
+    assert pa.concat_tables(groups).combine_chunks().equals(whole[0].combine_chunks())
+
+
 def test_iter_packed_bfd_reads_columns_chunked_apart_with_empty_chunks():
     documents = _documents(8, 900, 700)
     ids, labels = documents["input_ids"], documents["labels"]
