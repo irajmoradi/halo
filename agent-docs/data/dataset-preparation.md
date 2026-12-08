@@ -274,20 +274,29 @@ width of `input_ids` (`int32`).
 A map's callable is pickled once per map, not per worker task (`_PickledOnceCallable`,
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
 rows and 50 s as packed text. Under the fork start method it is not pickled at all: the workers fork inside the map
-and read it from memory, so none rebuilds a captured tokenizer. Raw text is encoded a batch at a time. A stock fast
-tokenizer is called through its backend's `encode_batch`, in calls of at most 8 Mi characters (a document over 1 Mi
-characters alone), and each row's ids go straight into an `int32` buffer (`halo/data/pipeline/text_rows.py`); a batch
-holding an id past `int32` is returned as `int64` lists instead. Any other tokenizer is called once per document, as an
-override of its call may take only a `str`. Its rows are dealt to the workers in turn (`deal_rows`), every 1024th row
-from each start, so no worker's shard is a stretch of long documents; the tokenized split reads back in order through
-an indices mapping. A dealt map's shards are mapped in a fork tree that writes the shard files `datasets`' multi-worker
-map would write, which that map then loads; a failing shard raises its own exception in the caller. Rejection rows of
-integer-list ids are judged in Arrow, in-process, from list offsets and first mask values.
+and read it from memory, so none rebuilds a captured tokenizer.
 
-A `bfd` bake keeps each document's first `max_length` tokens, so it encodes a document only up to the first line
-start past them (`halo/data/pipeline/line_prefix.py`): for a byte-level BPE whose pre-tokenizer always splits there,
-which a gate checks on the tokenizer itself, those ids are an exact prefix of the whole document's. Other tokenizers,
-and the tokenize stage on its own, encode whole documents.
+Raw text is encoded a batch at a time (`halo/data/pipeline/text_rows.py`). A stock fast tokenizer runs its backend's
+`encode_batch` on at most 8 Mi characters per call, and a document over 1 Mi characters is encoded alone. Each row's
+ids go straight into an `int32` buffer. A batch holding an id past `int32` is returned as `int64` lists instead. Any
+other tokenizer is called once per document, as an override of its call may take only a `str`.
+
+Raw-text rows are dealt to the workers in turn (`deal_rows`), every 1024th row from each start, so no worker's shard
+is a stretch of long documents. The tokenized split reads back in order through an indices mapping. A dealt map's
+shards are mapped in a fork tree that writes the shard files `datasets`' multi-worker map would write, and that map
+then loads them. A failing shard raises its own exception in the caller. Rejection rows of integer-list ids are judged
+in Arrow, in-process, from list offsets and first mask values.
+
+A `bfd` bake keeps each document's first `max_length` tokens. So it encodes a document only up to the first line start
+past them (`halo/data/pipeline/line_prefix.py`), where those ids are an exact prefix of the whole document's. A gate
+checks that on the tokenizer itself. It accepts a byte-level BPE whose split regex always splits there and reads
+nothing before a match (no lookbehind, `\A`, `\G` or `\K`). It also accepts a SentencePiece-style BPE such as Gemma's:
+one that rewrites and splits only at newline-free literals, merges nothing onto a newline and does not ignore merges.
+Other tokenizers, and the tokenize stage on its own, encode whole documents.
+
+Under the fork start method the tool loads the input dataset in a forked process while it loads the tokenizer. That
+process sends the prepared dataset back as the paths of its cache files. A load that fails prints its traceback there
+and raises in the tool.
 
 `bfd` and `bfd_split` pack in-process (`halo/data/pipeline/bfd_packing.py`): bins come from row lengths alone, picked
 batch by batch as TRL's segment tree picks them, so the artifact holds the same rows. `wrapped` packs on the
