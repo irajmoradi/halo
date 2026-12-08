@@ -10,6 +10,14 @@ from datasets import Dataset
 from halo.data.preprocessed import prepare_dataset_tool
 
 
+class _KeywordBuiltError(Exception):
+    """Pickles as its message alone and so cannot be rebuilt, as ``httpx.HTTPStatusError`` cannot."""
+
+    def __init__(self, message: str, *, status: int):
+        super().__init__(message)
+        self.status = status
+
+
 def test_the_input_loaded_beside_is_the_one_loaded_in_process(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
     source = tmp_path / "raw.parquet"
@@ -51,6 +59,15 @@ def test_a_failed_loading_process_prints_the_cause_its_report_drops(monkeypatch,
     with pytest.raises(ValueError, match="generating the train split failed"):
         prepare_dataset_tool.load_input_beside(types.SimpleNamespace(input="in", test_size=None), lambda: None)
     assert "OSError: corrupt data page" in capfd.readouterr().err
+
+
+def test_a_failure_that_cannot_be_rebuilt_arrives_as_its_type_and_message(monkeypatch):
+    def _refuse(_args):
+        raise _KeywordBuiltError("503 Service Unavailable", status=503)
+
+    monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", _refuse)
+    with pytest.raises(RuntimeError, match="^_KeywordBuiltError: 503 Service Unavailable$"):
+        prepare_dataset_tool.load_input_beside(types.SimpleNamespace(input="in", test_size=None), lambda: None)
 
 
 if __name__ == "__main__":

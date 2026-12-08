@@ -187,6 +187,16 @@ def _forks_workers() -> bool:
     return (multiprocess.get_start_method(allow_none=True) or multiprocess.get_all_start_methods()[0]) == "fork"
 
 
+def resolve_picklable_error(error: BaseException) -> BaseException:
+    """``error`` when ``ForkingPickler`` rebuilds it, else a ``RuntimeError`` naming its type and message, so a
+    process reporting its failure to its parent never has it hidden behind the parent's unpickling error."""
+    try:
+        ForkingPickler.loads(ForkingPickler.dumps(error))
+    except Exception:
+        return RuntimeError(f"{type(error).__name__}: {error}")
+    return error
+
+
 class _PickledOnceCallable:
     """A multi-worker map callable that pickles itself once: ``datasets`` pickles the callable into each task serially,
     about a second each for a captured tokenizer. Under the fork start method a worker, forked inside the map after
@@ -399,11 +409,7 @@ def _run_fork_tree(
     except BaseException as error:
         code = 1
         traceback.print_exc()
-        try:
-            report = ForkingPickler.dumps(error)
-            ForkingPickler.loads(report)  # the caller rebuilds it
-        except Exception:
-            report = ForkingPickler.dumps(RuntimeError(f"{type(error).__name__}: {error}"))
+        report = ForkingPickler.dumps(resolve_picklable_error(error))
         with open(pipes[rank][1], "wb", closefd=False) as pipe:
             pipe.write(report)
     finally:
