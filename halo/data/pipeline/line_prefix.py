@@ -3,6 +3,8 @@
 import json
 from collections.abc import Callable, Sized
 
+from tokenizers import Tokenizer
+from tokenizers.models import BPE
 from tokenizers.pre_tokenizers import PreTokenizer
 from transformers import PreTrainedTokenizer
 
@@ -53,23 +55,54 @@ def _is_split_at_every_line_start(pre_tokenizer: PreTokenizer) -> bool:
     return True
 
 
-def supports_line_prefix_encoding(tokenizer: PreTrainedTokenizer) -> bool:
-    """Whether a line start that follows a newline and opens neither whitespace nor ``/`` always begins a new token:
-    true of the GPT-style byte-level BPE splits (o200k, cl100k, Tekken), whose regexes end a match at a newline run
-    and never open a word with one. A normalizer, BPE dropout, or an added token that strips leading whitespace or
-    holds a newline could join the two sides, so any of them rules it out."""
-    backend = getattr(tokenizer, "backend_tokenizer", None)
-    if backend is None or backend.normalizer is not None or backend.pre_tokenizer is None:
+def _is_newline_free_literal(state: dict | None, kind: str) -> bool:
+    """None, or ``kind`` steps, sequences of them included, each matching a non-empty literal string, and writing a
+    non-empty one, that holds no newline: neither joins a line end to the next line nor moves a newline onto it."""
+    if state is None:
+        return True
+    if state["type"] == "Sequence":
+        steps = state["normalizers"] if kind == "Replace" else state["pretokenizers"]
+        return all(_is_newline_free_literal(step, kind) for step in steps)
+    if state["type"] != kind:
         return False
-    if getattr(backend.model, "dropout", None) is not None:
+    literals = [state["pattern"].get("String"), *([state["content"]] if kind == "Replace" else [])]
+    return all(literal and "\n" not in literal for literal in literals)
+
+
+def _is_bpe_merging_nothing_onto_a_newline(backend: Tokenizer) -> bool:
+    """A BPE model whose vocabulary holds the newline and no token with a newline followed by anything but a newline:
+    every merge forms a vocabulary token, so none joins a line end to the next line's first character."""
+    model = backend.model
+    if not isinstance(model, BPE) or model.continuing_subword_prefix or model.end_of_word_suffix:
+        return False
+    vocab = backend.get_vocab()
+    return "\n" in vocab and not any("\n" in token.rstrip("\n") for token in vocab)
+
+
+def supports_line_prefix_encoding(tokenizer: PreTrainedTokenizer) -> bool:
+    """Whether a line start that follows a newline and opens neither whitespace nor ``/`` always begins a new token.
+    True of the GPT-style byte-level BPE splits (o200k, cl100k, Tekken), whose regexes end a match at a newline run
+    and never open a word with one; the pre-tokenizer must split every line end and opener of a fixed grid there.
+    True too of a SentencePiece-style BPE (Gemma) that rewrites and splits only at newline-free literals and merges
+    nothing onto a newline, so the line either side of the start encodes apart. Any other normalizer, BPE dropout, or
+    an added token that strips leading whitespace or holds a newline could join the two sides, so rules it out."""
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None or getattr(backend.model, "dropout", None) is not None:
         return False
     if any(token.lstrip or "\n" in token.content for token in tokenizer.added_tokens_decoder.values()):
         return False
+    parts = (backend.normalizer, backend.pre_tokenizer)
     try:
-        state = json.loads(backend.pre_tokenizer.__getstate__())
-    except Exception:  # A custom Python pre-tokenizer has no serialized form.
+        normalizer, pre_tokenizer = (None if part is None else json.loads(part.__getstate__()) for part in parts)
+    except Exception:  # A custom Python normalizer or pre-tokenizer has no serialized form.
         return False
-    return _is_line_split_pre_tokenizer(state) and _is_split_at_every_line_start(backend.pre_tokenizer)
+    if normalizer is None and pre_tokenizer is not None and _is_line_split_pre_tokenizer(pre_tokenizer):
+        return _is_split_at_every_line_start(backend.pre_tokenizer)
+    return (
+        _is_newline_free_literal(normalizer, "Replace")
+        and _is_newline_free_literal(pre_tokenizer, "Split")
+        and _is_bpe_merging_nothing_onto_a_newline(backend)
+    )
 
 
 def _line_start_at_or_after(text: str, position: int) -> int:

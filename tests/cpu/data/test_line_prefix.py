@@ -2,6 +2,7 @@
 """Line-prefix encoding: a document cut at a token-safe line start encodes to an exact prefix of its whole encoding,
 the gate refuses tokenizers whose split could join a line to the next, and a bfd bake packs the same rows."""
 
+import functools
 import logging
 import random
 
@@ -46,6 +47,8 @@ def _document(rng: random.Random) -> str:
 
 
 _DOCUMENTS = [_document(random.Random(seed)) for seed in range(300)]
+# SentencePiece's space rewrite, as Gemma's normalizer writes it.
+_META_SPACE = normalizers.Replace(" ", "\u2581")
 
 
 def _byte_level_tokenizer(pattern: str = _TEKKEN, normalizer=None, added=()) -> PreTrainedTokenizerFast:
@@ -65,9 +68,21 @@ def _byte_level_tokenizer(pattern: str = _TEKKEN, normalizer=None, added=()) -> 
     return fast
 
 
-def test_gate_accepts_gpt_style_splits():
+def _sentencepiece_tokenizer(normalizer=_META_SPACE, train_split: str = "\n") -> PreTrainedTokenizerFast:
+    """Gemma's form: spaces rewritten to a meta symbol, then a split on the spaces left (none), so a document is one
+    BPE word; trained split at ``train_split``, so a newline only ever merges with newlines."""
+    tokenizer = Tokenizer(BPE(byte_fallback=True))
+    tokenizer.normalizer = normalizer
+    tokenizer.pre_tokenizer = pre_tokenizers.Split(train_split, behavior="isolated")
+    tokenizer.train_from_iterator(_DOCUMENTS, BpeTrainer(vocab_size=400, special_tokens=["</s>"]))
+    tokenizer.pre_tokenizer = pre_tokenizers.Split(" ", behavior="merged_with_previous")
+    return PreTrainedTokenizerFast(tokenizer_object=tokenizer, eos_token="</s>")
+
+
+def test_gate_accepts_gpt_style_splits_and_sentencepiece_bpe():
     assert supports_line_prefix_encoding(_byte_level_tokenizer(_TEKKEN))
     assert supports_line_prefix_encoding(_byte_level_tokenizer(_CL100K))
+    assert supports_line_prefix_encoding(_sentencepiece_tokenizer())
 
 
 @pytest.mark.parametrize(
@@ -78,6 +93,12 @@ def test_gate_accepts_gpt_style_splits():
         pytest.param(lambda: _byte_level_tokenizer(normalizer=normalizers.NFC()), id="normalizer"),
         pytest.param(lambda: _byte_level_tokenizer(added=[AddedToken("<x>", lstrip=True)]), id="lstrip-added-token"),
         pytest.param(lambda: _byte_level_tokenizer(added=["a\nb"]), id="added-token-with-newline"),
+        pytest.param(lambda: _sentencepiece_tokenizer(train_split="\t"), id="merges-across-a-line-start"),
+        pytest.param(
+            lambda: _sentencepiece_tokenizer(normalizers.Sequence([normalizers.Prepend("\u2581"), _META_SPACE])),
+            id="prepending-normalizer",
+        ),
+        pytest.param(lambda: _sentencepiece_tokenizer(normalizers.Replace("x", "")), id="deleting-normalizer"),
     ],
 )
 def test_gate_refuses_splits_that_can_join_lines(tokenizer):
@@ -101,10 +122,17 @@ def test_gate_refuses_a_tokenizer_without_a_rust_backend():
     assert not supports_line_prefix_encoding(_Words())
 
 
-@pytest.mark.parametrize("pattern", [_TEKKEN, _CL100K])
+@pytest.mark.parametrize(
+    "build",
+    [
+        functools.partial(_byte_level_tokenizer, _TEKKEN),
+        functools.partial(_byte_level_tokenizer, _CL100K),
+        _sentencepiece_tokenizer,
+    ],
+)
 @pytest.mark.parametrize("needed", [1, 7, 60, 150])
-def test_prefix_is_exact_and_long_enough(pattern, needed, monkeypatch):
-    tokenizer = _byte_level_tokenizer(pattern)
+def test_prefix_is_exact_and_long_enough(build, needed, monkeypatch):
+    tokenizer = build()
     # Small first pieces, so documents take several rounds.
     monkeypatch.setattr(line_prefix, "_FIRST_PIECE_CHARS_PER_TOKEN", 1)
     whole = tokenizer(_DOCUMENTS, add_special_tokens=False)["input_ids"]
@@ -115,7 +143,8 @@ def test_prefix_is_exact_and_long_enough(pattern, needed, monkeypatch):
     for full, prefix in zip(whole, prefixes, strict=True):
         assert prefix == full[: len(prefix)]
         assert len(prefix) >= min(needed, len(full))
-    assert any(len(prefix) < len(full) for full, prefix in zip(whole, prefixes, strict=True))
+    cut = any(len(prefix) < len(full) for full, prefix in zip(whole, prefixes, strict=True))
+    assert cut or max(map(len, whole)) <= needed
 
 
 @pytest.mark.parametrize(("truncate", "read_tokens"), [(True, None), (False, 24)])
