@@ -16,8 +16,8 @@ _VOCAB = {"[UNK]": 0, "</s>": 1, "hello": 2, "world": 3, "HELLO": 4, "WORLD": 5,
 _TEXTS = ["hello world", "world\thello tab", "HELLO world", "tab\ttab", "hello", "odd hello</s>world"]
 
 
-def _word_level(cls: type[PreTrainedTokenizerFast] = PreTrainedTokenizerFast, vocab=None) -> PreTrainedTokenizerFast:
-    backend = Tokenizer(models.WordLevel(vocab or _VOCAB, unk_token="[UNK]"))
+def _word_level(cls: type[PreTrainedTokenizerFast] = PreTrainedTokenizerFast) -> PreTrainedTokenizerFast:
+    backend = Tokenizer(models.WordLevel(_VOCAB, unk_token="[UNK]"))
     backend.pre_tokenizer = pre_tokenizers.Whitespace()
     return cls(tokenizer_object=backend, eos_token="</s>", unk_token="[UNK]")
 
@@ -75,6 +75,18 @@ def test_a_source_column_named_like_an_output_column_keeps_its_type(tmp_path, mo
     tokenized = tokenize_dataset(dataset, tokenizer, config)
     assert tokenized.features == Features({"input_ids": int64_lists, "attention_mask": int64_lists})
     assert tokenized["input_ids"] == [tokenizer(text)["input_ids"] + [1] for text in _TEXTS]
+
+
+def test_ids_past_int32_come_back_as_python_lists():
+    """Python ints, which datasets stores as int64 where a batch holds an id past int32, as it did for a row map."""
+    tokenizer = _word_level()
+    # Swapped in after construction, which copies the backend through a serialization as long as the largest id.
+    tokenizer.backend_tokenizer.model = models.WordLevel({**_VOCAB, "world": 2**31}, unk_token="[UNK]")
+    rows = build_text_batch_processor(tokenizer, max_length=64)({"text": _TEXTS[:3]})
+    assert rows == {
+        "input_ids": [[2, 2**31, 1], [2**31, 2, 6, 1], [4, 2**31, 1]],
+        "attention_mask": [[1] * 3, [1] * 4, [1] * 3],
+    }
 
 
 if __name__ == "__main__":

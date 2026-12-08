@@ -192,6 +192,12 @@ def _batch_encoder(tokenizer: PreTrainedTokenizer) -> tuple[Callable[[list[str]]
     ], list
 
 
+def _has_ids_past_int32(tokenizer: PreTrainedTokenizer) -> bool:
+    """Whether a fast tokenizer's vocabulary holds an id past int32's range, which its backend's u32 ids allow."""
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    return backend is not None and max(backend.get_vocab().values(), default=0) > np.iinfo(np.int32).max
+
+
 def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -207,7 +213,8 @@ def build_text_batch_processor(
     (``bfd``), lets a longer document stop at a line start past them where the tokenizer allows, reading the same ids.
     Returns the int32 ids and int8 mask ``datasets`` stores, as an Arrow table that replaces the batch: a map removes
     every input column. ``as_python_lists`` returns Python lists instead, which ``datasets`` types as a row map's: by
-    the input's columns of the same names where it has them."""
+    the input's columns of the same names where it has them, else by their values, as it does for a tokenizer with ids
+    past int32."""
     eos_id = tokenizer.eos_token_id
     add_eos = append_eos and eos_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
@@ -219,6 +226,9 @@ def build_text_batch_processor(
     if reads_prefix and not by_lines:
         logger.info("The tokenizer encodes whole documents: supports_line_prefix_encoding refuses it.")
     eos = [eos_id] if add_eos else []
+    wide = _has_ids_past_int32(tokenizer)
+    as_python_lists = as_python_lists or wide
+    id_code = "q" if wide else "i"  # an array typecode, which numpy reads as int64 or int32
 
     def process_batch(batch: dict[str, list]) -> pa.Table | dict[str, list]:
         texts = batch.get(text_field) or [None] * len(next(iter(batch.values())))
@@ -231,8 +241,8 @@ def build_text_batch_processor(
             encoded = [[encoding] for encoding in encode(kept_texts)] if kept else []
         rejection = build_rejection_row()
         pieces_by_row = dict(zip(kept, encoded, strict=True))
-        # Each row's ids go straight into one int32 buffer: the batch never holds a Python int per token at once.
-        values, offsets = array("i"), array("i", [0])
+        # Each row's ids go straight into one buffer: the batch never holds a Python int per token at once.
+        values, offsets = array(id_code), array("i", [0])
         for i in range(len(texts)):
             start = len(values)
             for piece in pieces_by_row.get(i, ()):
@@ -242,7 +252,7 @@ def build_text_batch_processor(
             values.fromlist(eos if i in pieces_by_row else rejection["input_ids"])
             offsets.append(len(values))
         ids = pa.ListArray.from_arrays(
-            pa.array(np.frombuffer(offsets, np.int32)), pa.array(np.frombuffer(values, np.int32))
+            pa.array(np.frombuffer(offsets, np.int32)), pa.array(np.frombuffer(values, id_code))
         )
         mask = np.ones(len(values), dtype=np.int8)
         mask[ids.offsets.to_numpy()[np.setdiff1d(np.arange(len(texts)), kept)]] = rejection["attention_mask"][0]
