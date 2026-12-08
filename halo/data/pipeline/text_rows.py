@@ -199,13 +199,15 @@ def build_text_batch_processor(
     append_eos: bool = True,
     truncate: bool = True,
     read_tokens: int | None = None,
-) -> Callable[[dict[str, list]], pa.Table]:
+    as_python_lists: bool = False,
+) -> Callable[[dict[str, list]], pa.Table | dict[str, list]]:
     """Batched map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the
     typed rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy
     (``bfd_split`` keeps it, ``bfd`` drops it); ``read_tokens``, for a consumer that reads only each row's first tokens
     (``bfd``), lets a longer document stop at a line start past them where the tokenizer allows, reading the same ids.
     Returns the int32 ids and int8 mask ``datasets`` stores, as an Arrow table that replaces the batch: a map removes
-    every input column."""
+    every input column. ``as_python_lists`` returns Python lists instead, which ``datasets`` types as a row map's: by
+    the input's columns of the same names where it has them."""
     eos_id = tokenizer.eos_token_id
     add_eos = append_eos and eos_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
@@ -218,7 +220,7 @@ def build_text_batch_processor(
         logger.info("The tokenizer encodes whole documents: supports_line_prefix_encoding refuses it.")
     eos = [eos_id] if add_eos else []
 
-    def process_batch(batch: dict[str, list]) -> pa.Table:
+    def process_batch(batch: dict[str, list]) -> pa.Table | dict[str, list]:
         texts = batch.get(text_field) or [None] * len(next(iter(batch.values())))
         kept = [i for i, text in enumerate(texts) if isinstance(text, str) and text]
         kept_texts = [texts[i] for i in kept]
@@ -244,6 +246,7 @@ def build_text_batch_processor(
         )
         mask = np.ones(len(values), dtype=np.int8)
         mask[ids.offsets.to_numpy()[np.setdiff1d(np.arange(len(texts)), kept)]] = rejection["attention_mask"][0]
-        return pa.table({"input_ids": ids, "attention_mask": pa.ListArray.from_arrays(ids.offsets, pa.array(mask))})
+        table = pa.table({"input_ids": ids, "attention_mask": pa.ListArray.from_arrays(ids.offsets, pa.array(mask))})
+        return table.to_pydict() if as_python_lists else table
 
     return process_batch
