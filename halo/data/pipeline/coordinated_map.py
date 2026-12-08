@@ -189,8 +189,9 @@ def _forks_workers() -> bool:
 
 def supports_forked_children() -> bool:
     """Whether this process may fork children and wait for them itself: ``multiprocess`` starts workers by fork and
-    SIGCHLD is not ignored, as while it is the kernel reaps a child before its parent's wait can."""
-    return _forks_workers() and signal.getsignal(signal.SIGCHLD) != signal.SIG_IGN
+    SIGCHLD has its default action, as ignored the kernel reaps a child before its parent's wait can, and caught a
+    handler that reaps may take it first."""
+    return _forks_workers() and signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL
 
 
 def resolve_picklable_error(error: BaseException) -> BaseException:
@@ -429,9 +430,10 @@ def _shards_mapped_in_fork_tree(
     """Maps each contiguous shard datasets' multi-worker map would, in a forked process of its own, into the cache
     file that map then loads, and enters once all are reaped. datasets forks its workers one by one, most of a second
     each on a slow fork; here each process forks half its shards to a child before mapping its own, so the forks run
-    log2-deep. Raises a failed shard's error once the tree is stopped. Forks nothing off the fork start method, for an
-    in-process or ``with_rank`` map, or while a shard set of any worker count is cached, which datasets' map loads."""
-    # datasets' pool copes with an ignored SIGCHLD, which the fork tree's own waits cannot.
+    log2-deep. Raises a failed shard's error once the tree is stopped. Forks nothing where
+    :func:`supports_forked_children` does not hold, for an in-process or ``with_rank`` map, or while a shard set of
+    any worker count is cached, which datasets' map loads."""
+    # datasets' pool copes with an ignored or caught SIGCHLD, which the fork tree's own waits cannot.
     if not (supports_forked_children() and _maps_in_workers(num_proc) and not op_kwargs.get("with_rank")):
         yield
         return

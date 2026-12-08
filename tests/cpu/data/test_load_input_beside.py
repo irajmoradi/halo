@@ -89,11 +89,18 @@ def _ignored_sigchld():
 
 
 @pytest.fixture
+def _caught_sigchld():
+    held = signal.signal(signal.SIGCHLD, lambda signum, frame: None)
+    yield
+    signal.signal(signal.SIGCHLD, held)
+
+
+@pytest.fixture
 def _spawn_start_method(monkeypatch):
     monkeypatch.setattr(multiprocess, "get_start_method", lambda allow_none=False: "spawn")
 
 
-@pytest.mark.parametrize("unforkable", ["_spawn_start_method", "_ignored_sigchld"])
+@pytest.mark.parametrize("unforkable", ["_spawn_start_method", "_ignored_sigchld", "_caught_sigchld"])
 def test_the_input_loads_in_process_where_the_fork_tree_would_not_fork(unforkable, request, monkeypatch):
     request.getfixturevalue(unforkable)
     monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", lambda _args: os.getpid())

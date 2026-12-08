@@ -2,6 +2,7 @@
 """A multi-worker coordinated map asked to deal its rows (``deal_rows=True``) hands them to the workers in turn, so
 each samples the whole split, and gives the output back in the input's order: the rows a single-process map writes."""
 
+import contextlib
 import os
 import pickle
 import signal
@@ -145,8 +146,16 @@ def test_a_forked_dealt_maps_processes_share_the_callers_group_and_the_signals_i
     assert set(mapped["group"]) == {os.getpgid(0)}
 
 
-def test_a_dealt_map_maps_while_sigchld_is_ignored():
-    held = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+def _reap_children(signum, frame):
+    """A supervisor's SIGCHLD handler: reaps whichever children have exited."""
+    with contextlib.suppress(ChildProcessError):
+        while os.waitpid(-1, os.WNOHANG)[0]:
+            pass
+
+
+@pytest.mark.parametrize("handler", [signal.SIG_IGN, _reap_children], ids=["ignored", "reaped-by-a-handler"])
+def test_a_dealt_map_maps_whatever_sigchld_does(handler):
+    held = signal.signal(signal.SIGCHLD, handler)
     try:
         dataset = Dataset.from_dict({"value": list(range(3000))})
         mapped = coordinated_map(dataset, _double, desc="sigchld", num_proc=4, deal_rows=True)
