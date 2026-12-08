@@ -38,3 +38,20 @@ def test_a_failed_or_dead_loading_process_raises(monkeypatch):
     monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", lambda _args: os._exit(3))
     with pytest.raises(RuntimeError, match="exited with code 3"):
         prepare_dataset_tool.load_input_beside(args, lambda: None)
+
+
+def test_a_failed_loading_process_prints_the_cause_its_report_drops(monkeypatch, capfd):
+    def _refuse(_args):
+        try:
+            raise OSError("corrupt data page")
+        except OSError as error:
+            raise ValueError("generating the train split failed") from error
+
+    monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", _refuse)
+    with pytest.raises(ValueError, match="generating the train split failed"):
+        prepare_dataset_tool.load_input_beside(types.SimpleNamespace(input="in", test_size=None), lambda: None)
+    assert "OSError: corrupt data page" in capfd.readouterr().err
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

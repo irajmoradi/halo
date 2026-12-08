@@ -9,6 +9,7 @@ import logging
 import os
 import shutil
 import sys
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -154,6 +155,7 @@ def _send_input_dataset(args: PrepareDatasetArguments, sender: Any) -> None:
     try:
         sender.send(load_input_dataset(args))
     except BaseException as error:
+        traceback.print_exc()  # the pickle sent back drops the traceback and the chained cause
         sender.send(error)
 
 
