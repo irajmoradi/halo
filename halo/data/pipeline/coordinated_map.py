@@ -30,7 +30,7 @@ from datasets import fingerprint as hf_fingerprint
 from datasets.arrow_writer import ArrowWriter
 from datasets.table import InMemoryTable
 from multiprocess.reduction import ForkingPickler
-from trl.data_utils import _pack_wrapped
+from trl.data_utils import _pack_bfd, _pack_wrapped
 
 from halo.checkpoint.atomic import staged_file
 from halo.data.pipeline.bfd_packing import iter_packed_bfd
@@ -95,10 +95,11 @@ def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> 
     return packed.append_column("seq_lengths", lengths)
 
 
-# The strategies TRL's per-batch packer packs on the map's workers.
-_TRL_PACKERS = {"wrapped": _pack_wrapped_with_document_lengths}
-# The best-fit-decreasing strategies packed in-process by :func:`iter_packed_bfd`, by their overflow handling.
-BFD_OVERFLOW_BY_STRATEGY = {"bfd": "truncate", "bfd_split": "split"}
+_TRL_PACKERS = {
+    "bfd": functools.partial(_pack_bfd, on_seq_length_overflow="truncate"),
+    "bfd_split": functools.partial(_pack_bfd, on_seq_length_overflow="split"),
+    "wrapped": _pack_wrapped_with_document_lengths,
+}
 
 
 def dataset_num_proc_override() -> int | None:
@@ -791,7 +792,7 @@ def _pack_bfd_in_process(documents: Dataset, seq_length: int, strategy: str, cac
     beside it: in-process, as binning reads only row lengths and a worker pool would cost more to start."""
     if not os.path.exists(cache_file_name):
         positions = None if documents._indices is None else documents._indices.column(0).to_numpy()
-        overflow = BFD_OVERFLOW_BY_STRATEGY[strategy]
+        overflow = _TRL_PACKERS[strategy].keywords["on_seq_length_overflow"]
         groups = iter_packed_bfd(documents.data.table, seq_length, _PACK_BATCH_ROWS, positions, overflow)
         with (
             staged_file(*os.path.split(cache_file_name), durable=False) as staged,
@@ -810,12 +811,11 @@ def coordinated_pack(
     split: str = "train",
     num_proc: int = DATASET_NUM_PROC,
 ) -> Dataset:
-    """COLLECTIVE: TRL's single-process ``pack_dataset`` into a deterministic cache file the other ranks reuse, bfd
-    in-process, ``wrapped`` by whole batches on ``num_proc`` workers. The packed rows carry no ``attention_mask``: the
-    packing collator builds its own and drops it."""
-    strategies = sorted({*_TRL_PACKERS, *BFD_OVERFLOW_BY_STRATEGY})
-    if strategy not in strategies:
-        raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {strategies}.")
+    """COLLECTIVE: TRL's ``pack_dataset`` into a cache file the other ranks reuse, bfd in-process. Workers pack whole
+    batches, so rows match TRL's single-process pack at any worker count. The packed rows carry no ``attention_mask``:
+    the packing collator builds its own and drops it."""
+    if strategy not in _TRL_PACKERS:
+        raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
     operation_name = f"packing the {split} split"
     documents = dataset.remove_columns("attention_mask") if "attention_mask" in dataset.column_names else dataset
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
@@ -833,7 +833,7 @@ def coordinated_pack(
     def pack_rows(**operation_kwargs) -> Dataset:
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
-        if strategy in BFD_OVERFLOW_BY_STRATEGY:
+        if strategy != "wrapped":
             return _pack_bfd_in_process(documents, seq_length, strategy, operation_kwargs["cache_file_name"])
         return batch_starts.with_format("arrow").map(
             pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs

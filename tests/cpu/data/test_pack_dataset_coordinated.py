@@ -14,7 +14,7 @@ import pytest
 from datasets import Dataset
 from trl.data_utils import pack_dataset
 
-from halo.data.pipeline.coordinated_map import _TRL_PACKERS, BFD_OVERFLOW_BY_STRATEGY, coordinated_pack
+from halo.data.pipeline.coordinated_map import _TRL_PACKERS, coordinated_pack
 from halo.data.pipeline.map_cache_key import _RENDER_LIBRARY_VERSIONS, rank_stable_dataset_id, stamp_cache_key
 from halo.data.preprocessed.metadata import _PackingStrategy
 
@@ -190,8 +190,7 @@ def test_an_empty_split_is_refused_by_name(tmp_path, monkeypatch, strategy):
 
 
 def test_the_pack_runs_exactly_the_strategies_a_bake_accepts():
-    assert not set(_TRL_PACKERS) & set(BFD_OVERFLOW_BY_STRATEGY)
-    assert sorted({*_TRL_PACKERS, *BFD_OVERFLOW_BY_STRATEGY}) == sorted(get_args(_PackingStrategy))
+    assert sorted(_TRL_PACKERS) == sorted(get_args(_PackingStrategy))
 
 
 def test_an_unknown_strategy_is_refused_by_name(documents):
