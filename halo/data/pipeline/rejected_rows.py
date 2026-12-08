@@ -114,9 +114,8 @@ def is_judged_in_arrow(schema: pa.Schema, filter_field: str = "input_ids") -> bo
 
 
 def valid_example_mask(table: pa.Table, filter_field: str = "input_ids") -> np.ndarray:
-    """:func:`is_valid_example` per row of a table :func:`is_judged_in_arrow` accepts, a null mask value counting as
-    zero. Only a mask opening with a zero or null (a rejection row) is read whole, through a filter: it runs chunk by
-    chunk, where a take or a concatenation would copy, and page in, every value of the column."""
+    """:func:`is_valid_example` per row of a table :func:`is_judged_in_arrow` accepts, a null mask value as zero. Only
+    a mask opening with a zero or null is read whole, by a filter, as a take would copy every value of the column."""
     keep = pc.fill_null(pc.greater(pc.list_value_length(table.column(filter_field)), 0), False).to_numpy()
     if "attention_mask" not in table.column_names:
         return keep

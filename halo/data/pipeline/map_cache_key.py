@@ -85,9 +85,8 @@ def _template_sig(chat_template: Any) -> str | None:
 
 
 def _backend_state_sig(serialized: str) -> str:
-    """md5 of a fast backend's serialized state without the per-call keys. ``tokenizers`` writes them in the head
-    before ``added_tokens``, so only that head is parsed and the multi-megabyte rest, its maps written ordered by id,
-    is hashed as written; a state laid out otherwise is parsed whole."""
+    """md5 of a fast backend's serialized state without the per-call keys, parsing only the head before ``added_tokens``
+    that holds them and hashing the multi-megabyte rest as written; a state laid out otherwise is parsed whole."""
     head, separator, body = serialized.partition(',"added_tokens":')
     try:
         state = json.loads(head + "}")

@@ -156,8 +156,8 @@ def _row_processor(
     read_tokens: int | None,
     source_columns: list[str],
 ) -> Callable:
-    """A packed raw-text artifact leaves the overflow to the strategy. A source column named like an output column
-    types it, as in a row map, so raw-text rows are then returned as Python lists."""
+    """A packed raw-text artifact leaves the overflow to the strategy; a source column named like an output one types
+    it, as in a row map, so raw-text rows are then Python lists."""
     if config.mode == "text":
         return build_text_batch_processor(
             tokenizer=tokenizer,

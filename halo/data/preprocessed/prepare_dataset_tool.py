@@ -2,7 +2,6 @@
 arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
 import contextlib
-import functools
 import gc
 import hashlib
 import logging
@@ -14,7 +13,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-import multiprocess
 import multiprocess.connection
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
@@ -167,11 +165,9 @@ def _send_input_dataset(args: PrepareDatasetArguments, sender: multiprocess.conn
 
 
 def load_input_beside(args: PrepareDatasetArguments, load_other: Callable[[], Any]) -> tuple[Any, DatasetDict]:
-    """``(load_other(), load_input_dataset(args))``, loaded at once: the input in a forked process that sends it back,
-    a prepared dataset pickling as the paths of its cache files. Each load keeps one core busy for seconds; one after
-    the other where :func:`supports_forked_children` does not hold. Raises what either load raises (the input's error
-    as a ``RuntimeError`` naming its type when it cannot be rebuilt), or a ``RuntimeError`` when the loading process
-    dies before it sends the input."""
+    """``(load_other(), load_input_dataset(args))``, the input loaded at once in a forked process that sends it back
+    (one after the other without :func:`supports_forked_children`). Raises what either load raises, or a
+    ``RuntimeError`` when the loading process dies before it sends the input."""
     if not supports_forked_children():
         return load_other(), load_input_dataset(args)
     context = multiprocess.get_context("fork")
@@ -400,9 +396,8 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor, dataset = load_input_beside(
-            args, functools.partial(load_vlm_processor if config.is_vlm else load_tokenizer, config)
-        )
+        load_processor = load_vlm_processor if config.is_vlm else load_tokenizer
+        tokenizer_or_processor, dataset = load_input_beside(args, lambda: load_processor(config))
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)
