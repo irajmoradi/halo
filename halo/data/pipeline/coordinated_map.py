@@ -20,7 +20,6 @@ from collections.abc import Callable
 from typing import Any, NoReturn
 
 import datasets
-import multiprocess
 import multiprocess.connection
 import numpy as np
 import pyarrow as pa
@@ -74,8 +73,7 @@ _forked_callables: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 _PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
 # How datasets' multi-worker map names each shard's cache file after its own.
 _SHARD_SUFFIX = inspect.signature(Dataset.map).parameters["suffix_template"].default
-# The stride a dealt map deals its rows by: at most this many workers each get whole residue classes. Fixed, so no
-# host's worker count enters the cache key.
+# A dealt map's stride, the most workers it deals whole residue classes to; fixed, so no worker count keys the cache.
 _DEAL_STRIDE = 1024
 # Rows per chunk of an index table :func:`_read_through` builds.
 _INDEX_CHUNK_ROWS = 1 << 16
@@ -188,15 +186,13 @@ def _forks_workers() -> bool:
 
 
 def supports_forked_children() -> bool:
-    """Whether this process may fork children and wait for them itself: ``multiprocess`` starts workers by fork and
-    SIGCHLD has its default action, as ignored the kernel reaps a child before its parent's wait can, and caught a
-    handler that reaps may take it first."""
+    """Whether this process may fork children and wait for them itself: ``multiprocess`` forks its workers and SIGCHLD
+    has its default action, as ignored the kernel reaps a child before its parent's wait, and caught a handler may."""
     return _forks_workers() and signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL
 
 
 def resolve_picklable_error(error: BaseException) -> BaseException:
-    """``error`` when ``ForkingPickler`` rebuilds it, else a ``RuntimeError`` naming its type and message, so a
-    process reporting its failure to its parent never has it hidden behind the parent's unpickling error."""
+    """``error`` when ``ForkingPickler`` rebuilds it, else a ``RuntimeError`` naming its type and message."""
     try:
         ForkingPickler.loads(ForkingPickler.dumps(error))
     except Exception:
@@ -206,9 +202,8 @@ def resolve_picklable_error(error: BaseException) -> BaseException:
 
 class _PickledOnceCallable:
     """A multi-worker map callable that pickles itself once: ``datasets`` pickles the callable into each task serially,
-    about a second each for a captured tokenizer. Under the fork start method a worker, forked inside the map after
-    this registers, reads it from memory by ``cache_key`` instead. ``cache_key`` rides along so the fingerprint
-    ``datasets`` takes, which holds no helper's source, changes with the cache name."""
+    about a second each for a captured tokenizer; a worker forked after it registers reads it by ``cache_key``, which
+    rides along so the fingerprint ``datasets`` takes, holding no helper's source, changes with the cache name."""
 
     def __init__(self, fn: Callable, fn_kwargs: dict | None, cache_key: str):
         self._fn = functools.partial(fn, **fn_kwargs) if fn_kwargs else fn
@@ -327,9 +322,8 @@ def _with_undecoded_images(dataset: Dataset | DatasetDict) -> Dataset | DatasetD
 
 
 def _read_through(dataset: Dataset, positions: np.ndarray, transform: str) -> Dataset:
-    """``dataset.select(positions)``, its index table built in Arrow and composed with any indices mapping
-    ``dataset`` has: datasets' select walks the positions as Python ints, gigabytes at a hundred million rows. The
-    table is chunked so a worker's contiguous shard of it pickles only its own chunks, not the whole index."""
+    """``dataset.select(positions)`` with its index table built in Arrow, as datasets' select walks the positions as
+    Python ints, and chunked, so a worker's contiguous shard of it pickles only its own chunks."""
     if dataset.list_indexes():
         raise ValueError(f"Cannot read {transform} through a dataset with attached indexes {dataset.list_indexes()}.")
     indices = positions.astype(np.uint64)
@@ -356,9 +350,8 @@ def _read_through(dataset: Dataset, positions: np.ndarray, transform: str) -> Da
 
 
 def _dealing_order(num_rows: int, stride: int) -> np.ndarray:
-    """The rows reordered for a multi-worker map: every ``stride``-th row from each start, start by start. datasets
-    gives each worker a contiguous shard of this order, a run of about ``stride / workers`` residue classes that each
-    span the split, so no stretch of long documents sets the map's wall time."""
+    """Every ``stride``-th row from each start, start by start: each worker's contiguous shard of this order then spans
+    the split, so no stretch of long documents sets the map's wall time."""
     return np.concatenate([np.arange(start, num_rows, stride) for start in range(stride)])
 
 
@@ -386,9 +379,8 @@ def _exit_at_end_of_file(fd: int) -> None:
 def _run_fork_tree(
     dataset: Dataset, fn: Callable, op_kwargs: dict, num_proc: int, cache_file_name: str, pipes: list[tuple[int, int]]
 ) -> NoReturn:
-    """The root of :func:`_shards_mapped_in_fork_tree`'s tree; never returns. A process's failure, its own or a
-    child's death by a signal, is printed and pickled to its rank's pipe; every process exits once the caller closes
-    its end of the last pipe."""
+    """The root of :func:`_shards_mapped_in_fork_tree`'s tree; never returns. A process prints its failure, its own or
+    a child's death by a signal, and pickles it to its rank's pipe; all exit once the caller closes the last pipe."""
     code, rank, count, children = 1, 0, num_proc, []
     try:
         os.close(pipes[-1][1])
@@ -416,9 +408,8 @@ def _run_fork_tree(
     except BaseException as error:
         code = 1
         traceback.print_exc()
-        report = ForkingPickler.dumps(resolve_picklable_error(error))
         with open(pipes[rank][1], "wb", closefd=False) as pipe:
-            pipe.write(report)
+            pipe.write(ForkingPickler.dumps(resolve_picklable_error(error)))
     finally:
         os._exit(code)
 
@@ -427,13 +418,9 @@ def _run_fork_tree(
 def _shards_mapped_in_fork_tree(
     dataset: Dataset, fn: Callable, op_kwargs: dict, num_proc: int | None, cache_file_name: str
 ):
-    """Maps each contiguous shard datasets' multi-worker map would, in a forked process of its own, into the cache
-    file that map then loads, and enters once all are reaped. datasets forks its workers one by one, most of a second
-    each on a slow fork; here each process forks half its shards to a child before mapping its own, so the forks run
-    log2-deep. Raises a failed shard's error once the tree is stopped. Forks nothing where
-    :func:`supports_forked_children` does not hold, for an in-process or ``with_rank`` map, or while a shard set of
-    any worker count is cached, which datasets' map loads."""
-    # datasets' pool copes with an ignored or caught SIGCHLD, which the fork tree's own waits cannot.
+    """Maps the shards of datasets' multi-worker map into the cache files it then loads, each process forking half its
+    shards to a child before mapping its own, so the forks run log2-deep; raises a failed shard's error. Forks nothing
+    without :func:`supports_forked_children`, for an in-process or ``with_rank`` map, or while any shard is cached."""
     if not (supports_forked_children() and _maps_in_workers(num_proc) and not op_kwargs.get("with_rank")):
         yield
         return
@@ -473,25 +460,20 @@ def _shards_mapped_in_fork_tree(
         yield
 
 
-def _dealt_map_work(
-    dataset: Dataset, fn: Callable, desc: str | None, op_kwargs: dict, operation_name: str
-) -> Callable[..., Dataset]:
-    """datasets' map of ``fn`` over ``dataset``'s rows dealt by :data:`_DEAL_STRIDE`, as
-    :func:`coordinated_dataset_operation` work: its output reads back in the input's order through an indices mapping.
-    Raises when the map does not write one row per input row, as no order could be given back."""
-
-    def run(**kwargs) -> Dataset:
-        dealt = _read_through(dataset, _dealing_order(len(dataset), _DEAL_STRIDE), f"dealt by {_DEAL_STRIDE}")
-        with _shards_mapped_in_fork_tree(dealt, fn, op_kwargs, kwargs["num_proc"], kwargs["cache_file_name"]):
-            mapped = dealt.map(fn, desc=desc, **op_kwargs, **kwargs)
-        if len(mapped) != len(dataset):
-            raise ValueError(
-                f"{operation_name} deals its rows (deal_rows=True) and wrote {len(mapped)} rows for {len(dataset)}: "
-                f"a dealt map writes one row per input row. Map without deal_rows."
-            )
-        return _read_through(mapped, _dealt_positions(len(dataset), _DEAL_STRIDE), "dealt back")
-
-    return run
+def _dealt_map(
+    dataset: Dataset, fn: Callable, desc: str | None, op_kwargs: dict, operation_name: str, **kwargs
+) -> Dataset:
+    """datasets' map of ``fn`` over ``dataset``'s rows dealt by :data:`_DEAL_STRIDE`, read back in the input's order
+    through an indices mapping. Raises when the map does not write one row per input row."""
+    dealt = _read_through(dataset, _dealing_order(len(dataset), _DEAL_STRIDE), f"dealt by {_DEAL_STRIDE}")
+    with _shards_mapped_in_fork_tree(dealt, fn, op_kwargs, kwargs["num_proc"], kwargs["cache_file_name"]):
+        mapped = dealt.map(fn, desc=desc, **op_kwargs, **kwargs)
+    if len(mapped) != len(dataset):
+        raise ValueError(
+            f"{operation_name} deals its rows (deal_rows=True) and wrote {len(mapped)} rows for {len(dataset)}: "
+            f"a dealt map writes one row per input row. Map without deal_rows."
+        )
+    return _read_through(mapped, _dealt_positions(len(dataset), _DEAL_STRIDE), "dealt back")
 
 
 def _cached_map_or_filter(
@@ -525,21 +507,15 @@ def _cached_map_or_filter(
     reject_self_capturing_fn(fn, num_proc, operation_name)
     if deal_rows and op_kwargs.get("with_indices"):
         raise ValueError(
-            f"{operation_name} deals its rows (deal_rows=True) and reads their indices (with_indices=True): a dealt "
-            f"row's index is its place in the deal. Drop one of the two."
+            f"{operation_name} reads a dealt row's place in the deal as its index: drop deal_rows or with_indices."
         )
     # A map given ``features`` types every column by them.
     pinned = op_kwargs.get("features") if operation == "map" else None
     json_typed = operation == "map" and pinned is None and has_json_columns(dataset)
     json_pinned = pinned is not None and has_json_leaves(pinned)
     # The cache holds a dealt map's rows in dealt order, so the deal keys it.
-    dealt = (
-        deal_rows
-        and isinstance(dataset, Dataset)
-        and len(dataset) > _DEAL_STRIDE
-        and not json_typed
-        and _maps_in_workers(num_proc)
-    )
+    dealt = deal_rows and isinstance(dataset, Dataset) and len(dataset) > _DEAL_STRIDE
+    dealt = dealt and not json_typed and _maps_in_workers(num_proc)
     if dealt:
         cache_key_extras = {**(cache_key_extras or {}), "dealt_by": _DEAL_STRIDE}
     cache_file_name = map_cache_file_name(
@@ -563,7 +539,7 @@ def _cached_map_or_filter(
     if json_typed:
         work = _typed_map_work(source, fn, desc, op_kwargs, operation_name)
     elif dealt:
-        work = _dealt_map_work(source, fn, desc, op_kwargs, operation_name)
+        work = functools.partial(_dealt_map, source, fn, desc, op_kwargs, operation_name)
     else:
         work = _operation_work(operation, source, fn, desc, op_kwargs)
 
@@ -589,9 +565,7 @@ def coordinated_map(
     """COLLECTIVE: a deterministically-cached ``dataset.map``; ``cache_key_extras`` keys the output-affecting tunables
     the function's source and closure do not show. ``decode_images=False`` hands ``map_fn`` each ``Image`` value as
     stored, ``{"bytes", "path"}``, so an image it passes on keeps its encoded bytes; it needs ``features`` pinned.
-    ``deal_rows=True``, for a map that writes one row per input row whatever rows share its batch, and reads no row
-    index, deals a multi-worker map's rows to the workers in turn, so each samples the whole split; the output reads
-    back through an indices mapping. A ``DatasetDict`` or a Json-typed input is mapped undealt."""
+    ``deal_rows=True`` deals a one-row-per-row map's rows to its workers in turn, so each samples the whole split."""
     return _cached_map_or_filter(
         "map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras, decode_images, deal_rows
     )
@@ -609,8 +583,7 @@ def coordinated_filter(
 
 
 def _keep_valid_rows(dataset: Dataset, filter_field: str) -> Dataset:
-    """The rows :func:`valid_example_mask` keeps, judged in one pass over ``dataset``'s own table and read through its
-    indices mapping, so no batch is gathered into the split's order; ``dataset`` itself when it keeps every row."""
+    """The rows :func:`valid_example_mask` keeps, judged over ``dataset``'s own table; ``dataset`` if it keeps all."""
     keep = valid_example_mask(dataset.data.table, filter_field)
     if dataset._indices is not None:
         keep = keep[dataset._indices.column(0).to_numpy()]
@@ -624,29 +597,22 @@ def coordinated_filter_valid_rows(
     num_proc: int = DATASET_NUM_PROC,
 ) -> Dataset | DatasetDict:
     """COLLECTIVE: :func:`coordinated_filter` dropping the rejection rows (:func:`is_valid_example`), keeping the
-    input's format. A split of integer-list ids is judged in Arrow in-process (:func:`_keep_valid_rows`): no id
-    becomes a Python object, and the verdicts cost milliseconds per hundred thousand rows, far less than starting a
-    worker pool. Any other split is judged row by row on ``num_proc`` workers, from its decoded values."""
+    format; integer-list ids are judged in Arrow in-process, far faster than starting a worker pool."""
     if isinstance(dataset, DatasetDict):
         return DatasetDict(
-            {
-                name: coordinated_filter_valid_rows(split, filter_field, desc, num_proc)
-                for name, split in dataset.items()
-            }
+            {key: coordinated_filter_valid_rows(split, filter_field, desc, num_proc) for key, split in dataset.items()}
         )
     if not is_judged_in_arrow(dataset.data.schema, filter_field):
         return coordinated_filter(
             dataset, functools.partial(is_valid_example, filter_field=filter_field), desc=desc, num_proc=num_proc
         )
-    # Every rank judges for itself, in memory; run_load_rank_first fills no cache here, it only makes the joins
-    # coordinated_filter makes, so ranks whose splits take either branch stay in step.
+    # run_load_rank_first fills no cache here, only making coordinated_filter's joins, so either branch keeps step.
     ensure_cache_dir()
     operation_name = f"filter operation ({desc})" if desc else "filter operation"
     kept = run_load_rank_first(functools.partial(_keep_valid_rows, dataset, filter_field), operation_name)
     if kept is not dataset:
-        stamp_cache_key(
-            kept, map_cache_file_name("filter", valid_example_mask, dataset, desc, {"field": filter_field})
-        )
+        cache_name = map_cache_file_name("filter", valid_example_mask, dataset, desc, {"field": filter_field})
+        stamp_cache_key(kept, cache_name)
     return kept
 
 
@@ -820,15 +786,13 @@ def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strate
     return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
 
 
-def _pack_bfd_in_process(documents: Dataset, seq_length: int, overflow: str, cache_file_name: str) -> Dataset:
-    """TRL's batched best-fit-decreasing pack of ``documents`` into ``cache_file_name`` (reused when it exists), packed
-    in-process by :func:`iter_packed_bfd`: binning reads only row lengths, so a worker pool would cost more to start
-    than the pack. The file is written beside its name and moved in whole."""
+def _pack_bfd_in_process(documents: Dataset, seq_length: int, strategy: str, cache_file_name: str) -> Dataset:
+    """TRL's batched best-fit-decreasing pack of ``documents`` into ``cache_file_name`` (reused when it exists), staged
+    beside it: in-process, as binning reads only row lengths and a worker pool would cost more to start."""
     if not os.path.exists(cache_file_name):
         positions = None if documents._indices is None else documents._indices.column(0).to_numpy()
-        groups = iter_packed_bfd(
-            documents.data.table, seq_length, _PACK_BATCH_ROWS, positions, on_seq_length_overflow=overflow
-        )
+        overflow = BFD_OVERFLOW_BY_STRATEGY[strategy]
+        groups = iter_packed_bfd(documents.data.table, seq_length, _PACK_BATCH_ROWS, positions, overflow)
         with (
             staged_file(*os.path.split(cache_file_name), durable=False) as staged,
             ArrowWriter(path=str(staged)) as writer,
@@ -846,10 +810,9 @@ def coordinated_pack(
     split: str = "train",
     num_proc: int = DATASET_NUM_PROC,
 ) -> Dataset:
-    """COLLECTIVE: TRL's ``pack_dataset`` into a deterministic cache file the other ranks reuse, its rows TRL's
-    single-process pack's. A best-fit-decreasing strategy packs in-process (:func:`_pack_bfd_in_process`); ``wrapped``
-    packs whole batches on ``num_proc`` workers. The packed rows carry no ``attention_mask``: the packing collator
-    builds its own and drops it."""
+    """COLLECTIVE: TRL's single-process ``pack_dataset`` into a deterministic cache file the other ranks reuse, bfd
+    in-process, ``wrapped`` by whole batches on ``num_proc`` workers. The packed rows carry no ``attention_mask``: the
+    packing collator builds its own and drops it."""
     strategies = sorted({*_TRL_PACKERS, *BFD_OVERFLOW_BY_STRATEGY})
     if strategy not in strategies:
         raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {strategies}.")
@@ -871,8 +834,7 @@ def coordinated_pack(
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
         if strategy in BFD_OVERFLOW_BY_STRATEGY:
-            overflow = BFD_OVERFLOW_BY_STRATEGY[strategy]
-            return _pack_bfd_in_process(documents, seq_length, overflow, operation_kwargs["cache_file_name"])
+            return _pack_bfd_in_process(documents, seq_length, strategy, operation_kwargs["cache_file_name"])
         return batch_starts.with_format("arrow").map(
             pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
         )
