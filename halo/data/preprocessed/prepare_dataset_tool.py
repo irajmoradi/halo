@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import multiprocess
+import multiprocess.connection
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
 from filelock import FileLock, Timeout
@@ -157,7 +158,7 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     return dataset
 
 
-def _send_input_dataset(args: PrepareDatasetArguments, sender: Any) -> None:
+def _send_input_dataset(args: PrepareDatasetArguments, sender: multiprocess.connection.Connection) -> None:
     try:
         sender.send(load_input_dataset(args))
     except BaseException as error:
@@ -166,9 +167,11 @@ def _send_input_dataset(args: PrepareDatasetArguments, sender: Any) -> None:
 
 
 def load_input_beside(args: PrepareDatasetArguments, load_other: Callable[[], Any]) -> tuple[Any, DatasetDict]:
-    """``load_other()`` and :func:`load_input_dataset`'s split set, loaded at once: the input in a forked process that
-    sends it back, a prepared dataset pickling as the paths of its cache files. Each load keeps one core busy for
-    seconds; one after the other where fork is unavailable."""
+    """``(load_other(), load_input_dataset(args))``, loaded at once: the input in a forked process that sends it back,
+    a prepared dataset pickling as the paths of its cache files. Each load keeps one core busy for seconds; one after
+    the other where :func:`supports_forked_children` does not hold. Raises what either load raises (the input's error
+    as a ``RuntimeError`` naming its type when it cannot be rebuilt), or a ``RuntimeError`` when the loading process
+    dies before it sends the input."""
     if not supports_forked_children():
         return load_other(), load_input_dataset(args)
     context = multiprocess.get_context("fork")
