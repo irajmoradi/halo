@@ -71,10 +71,12 @@ containers (2.433x, 2.459x, 2.505x, 2.525x, 2.670x), not the best of them.
 
 - whole sample: 3,391.1 at the base, 8,494.7 with the change, in rows/s
 
-The code is the same as the opt-mistral entry's. Gemma 4's tokenizer takes the SentencePiece-style route of the
-line-prefix gate (change 7), which alone ran 1.107x, 1.113x and 1.002x against the previous final in the same
-container. On `mistral-small-4-data-processing-cpu16` the code ran 2.160x and on `mistral-small-4-tokenization-cpu16`
-1.751x, each the median of five containers.
+Gemma 4's tokenizer takes the SentencePiece-style route of the line-prefix gate (change 7), which alone ran 1.107x,
+1.113x and 1.002x against the previous final in the same container. The change is in shared code, and this is its only
+entry, in the track where it gained most. On the other models' data-processing rows the same code ran, each the median
+of five containers: Nemotron 3.5 Lightning 2.327x, Inkling 2 Small 2.272x, gpt-oss-20b 2.253x, Muse Glimmer 30B
+2.252x, Mistral Small 4 2.160x (1.751x on its tokenization row) and Qwen3 4B 2.002x. Their runs are under
+`competition/artifacts/final-median` and `competition/artifacts/other-models`.
 
 ## How to reproduce
 
