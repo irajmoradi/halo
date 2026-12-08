@@ -23,6 +23,7 @@ from halo.data.conversation import (
     reject_image_content,
     resolve_json_value,
 )
+from halo.data.pipeline.barrier_pieces import encode_barrier_pieces, resolve_barrier_table
 from halo.data.pipeline.line_prefix import encode_line_prefixes, supports_line_prefix_encoding
 from halo.data.pipeline.rejected_rows import build_rejection_row
 from halo.models.introspection.context_window import is_bounded_length
@@ -192,14 +193,20 @@ def _uses_stock_fast_call(tokenizer: PreTrainedTokenizer) -> bool:
 
 
 def _batch_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], list[Sized]]:
-    """Encodes texts to Encodings, arrays or lists of ids, no special tokens or truncation: :func:`_encode_in_runs`
-    for a stock fast tokenizer and backend, else one call per text, as an override may take only a ``str``."""
+    """Encodes texts to Encodings, arrays or lists of ids, no special tokens or truncation, for a stock fast tokenizer
+    and backend by :func:`encode_barrier_pieces` where :func:`resolve_barrier_table` allows, its memo living as long
+    as the encoder, else :func:`_encode_in_runs`; any other tokenizer one call per text, as an override may take only
+    a ``str``."""
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if (
         _uses_stock_fast_call(tokenizer)
         and (backend.truncation, backend.padding) == (None, None)
         and backend.encode_special_tokens == tokenizer.split_special_tokens
     ):
+        table = resolve_barrier_table(tokenizer)
+        if table is not None:
+            return functools.partial(encode_barrier_pieces, backend, table, {})
+        logger.info("The tokenizer encodes whole texts: resolve_barrier_table refuses it.")
         return functools.partial(_encode_in_runs, backend)
     return lambda texts: [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
 
@@ -228,6 +235,7 @@ def build_text_batch_processor(
     if reads_prefix and not by_lines:
         logger.info("The tokenizer encodes whole documents: an override or supports_line_prefix_encoding refuses it.")
     eos = [eos_id] if add_eos else []
+    encode = _batch_encoder(tokenizer)
 
     def build_table(
         row_count: int, pieces_by_row: dict[int, list], id_code: str, cap: int | None, eos: list[int]
@@ -239,7 +247,10 @@ def build_text_batch_processor(
         for i in range(row_count):
             start = len(values)
             for piece in pieces_by_row.get(i, ()):
-                values.fromlist(piece.ids if isinstance(piece, Encoding) else list(piece))
+                if isinstance(piece, np.ndarray):
+                    values.frombytes(piece.astype(id_code).tobytes())
+                else:
+                    values.fromlist(piece.ids if isinstance(piece, Encoding) else list(piece))
             if cap is not None:
                 del values[start + cap if cap >= 0 else max(start, len(values) + cap) :]
             values.fromlist(eos if i in pieces_by_row else rejection["input_ids"])
@@ -255,7 +266,6 @@ def build_text_batch_processor(
         texts = [None] * len(next(iter(batch.values()))) if texts is None else list(texts)
         kept = [i for i, text in enumerate(texts) if isinstance(text, str) and text]
         documents = [texts[i] for i in kept]
-        encode = _batch_encoder(tokenizer)
         pieces = encode_line_prefixes(encode, documents, needed) if by_lines else [[ids] for ids in encode(documents)]
         pieces_by_row = dict(zip(kept, pieces, strict=True))
         try:
