@@ -23,8 +23,7 @@ _LINE_OPENERS = (
     *"!\"#$%&'()*+,-.:;<=>?@[\\]^_`{|}~",
     *("A", "a", "\u01c5", "\u02b0", "\u4e2d", "\u00e9", "\u0301", "1", "\u00b2", "\u216b", "\U0001f642"),
 )
-# Regex syntax that reads text before where a match starts (lookbehind, \A, \G, \K): a piece cut at a line start has
-# none, where the whole text has the line end.
+# Regex syntax reading text before a match's start (lookbehind, \A, \G, \K), which a piece cut at a line start lacks.
 _READS_BEHIND = re.compile(r"\(\?<[=!]|\\[AGK]")
 
 
@@ -66,9 +65,8 @@ def _is_newline_free_replace(state: dict) -> bool:
     holding a newline: none joins a line end to the next line or moves a newline onto it."""
     if state["type"] == "Sequence":
         return all(map(_is_newline_free_replace, state["normalizers"]))
-    if state["type"] != "Replace":
-        return False
-    return all(literal and "\n" not in literal for literal in (state["pattern"].get("String"), state["content"]))
+    literals = (state["pattern"].get("String"), state["content"]) if state["type"] == "Replace" else (None,)
+    return all(literal and "\n" not in literal for literal in literals)
 
 
 def _is_newline_free_split(state: dict) -> bool:
@@ -80,9 +78,8 @@ def _is_newline_free_split(state: dict) -> bool:
 
 
 def _is_bpe_merging_nothing_onto_a_newline(backend: Tokenizer) -> bool:
-    """A BPE model that merges every word, whose vocabulary holds the newline and no token with a newline followed by
-    anything but a newline: every merge forms a vocabulary token, so none joins a line end to the next line's first
-    character. ``ignore_merges`` would emit a cut piece that is itself a token whole, where the document merges."""
+    """A BPE model merging every word (no ``ignore_merges``, which would emit a cut piece that is a token whole), whose
+    vocabulary holds the newline and no token with a newline followed by anything but a newline."""
     model = backend.model
     if not isinstance(model, BPE) or model.continuing_subword_prefix or model.end_of_word_suffix:
         return False
@@ -91,12 +88,10 @@ def _is_bpe_merging_nothing_onto_a_newline(backend: Tokenizer) -> bool:
 
 
 def supports_line_prefix_encoding(tokenizer: PreTrainedTokenizer) -> bool:
-    """Whether a line start that follows a newline and opens neither whitespace nor ``/`` always begins a new token.
-    True of the GPT-style byte-level BPE splits (o200k, cl100k, Tekken), whose regexes end a match at a newline run
-    and never open a word with one; the pre-tokenizer must split every line end and opener of a fixed grid there.
-    True too of a SentencePiece-style BPE (Gemma) that rewrites and splits only at newline-free literals and merges
-    nothing onto a newline, so the line either side of the start encodes apart. Any other normalizer, BPE dropout, or
-    an added token that strips leading whitespace or holds a newline could join the two sides, so each rules it out."""
+    """Whether a line start after a newline, opening neither whitespace nor ``/``, always begins a new token: under a
+    byte-level BPE (o200k, Tekken) splitting a fixed grid of line ends and openers there, or a BPE (Gemma) rewriting
+    and splitting only at newline-free literals and merging nothing onto a newline, without dropout or an added token
+    that strips leading whitespace or holds a newline."""
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is None or getattr(backend.model, "dropout", None) is not None:
         return False
@@ -130,22 +125,19 @@ def _line_start_at_or_after(text: str, position: int) -> int:
 def encode_line_prefixes(
     encode: Callable[[list[str]], list[Sized]], texts: list[str], needed_tokens: int
 ) -> list[list]:
-    """Each text's pieces as ``encode`` returns them, one sized by its token count per text of a batch, as far as the
-    text's first token-safe line start past ``needed_tokens`` tokens, or all of it. Pieces end at line starts, so their
-    ids concatenate to the prefix's, whose first ``needed_tokens`` equal the whole text's. Requires
-    :func:`supports_line_prefix_encoding`."""
+    """Each text's pieces from ``encode`` (a batch in, one sized piece per text out), up to its first token-safe line
+    start past ``needed_tokens`` tokens: their ids concatenate to a prefix whose first ``needed_tokens`` equal the whole
+    text's. Requires :func:`supports_line_prefix_encoding`."""
     pieces: list[list] = [[] for _ in texts]
-    counts = [0] * len(texts)
-    ends = [0] * len(texts)
+    counts, ends = [0] * len(texts), [0] * len(texts)
     pending = list(range(len(texts)))
     while pending:
         batch = []
         for i in pending:
-            text, start = texts[i], ends[i]
-            missing = needed_tokens - counts[i]
+            start = ends[i]
             per_token = _PIECE_MARGIN * start / counts[i] if start else _FIRST_PIECE_CHARS_PER_TOKEN
-            ends[i] = _line_start_at_or_after(text, start + int(missing * per_token) + 1)
-            batch.append(text[start : ends[i]])
+            ends[i] = _line_start_at_or_after(texts[i], start + int((needed_tokens - counts[i]) * per_token) + 1)
+            batch.append(texts[i][start : ends[i]])
         for i, piece in zip(pending, encode(batch), strict=True):
             pieces[i].append(piece)
             counts[i] += len(piece)

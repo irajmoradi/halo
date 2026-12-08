@@ -31,12 +31,8 @@ logger = logging.getLogger(__name__)
 
 # What a fast tokenizer's call runs around its backend's ``encode_batch``: an override of any of them may change ids.
 _FAST_CALL_PATH = (
-    "__call__",
-    "_get_padding_truncation_strategies",
-    "_switch_to_input_mode",
-    "_encode_plus",
-    "set_truncation_and_padding",
-    "_convert_encoding",
+    *("__call__", "_get_padding_truncation_strategies", "_switch_to_input_mode", "_encode_plus"),
+    *("set_truncation_and_padding", "_convert_encoding"),
 )
 # Characters per ``encode_batch`` call, whose Encodings hold tens of bytes a token until their ids are copied out:
 # above a typical batch of web documents, which encodes fastest in one call.
@@ -179,35 +175,26 @@ def _encode_in_runs(backend: Tokenizer, texts: list[str]) -> list[Encoding | arr
     """Each text's Encoding from ``encode_batch`` over runs of texts of at most :data:`_RUN_CHARS` characters, a text
     past :data:`_ALONE_CHARS` alone; a run another follows keeps only its ids, as u32 arrays, before that one encodes."""
     encoded: list[Encoding | array] = []
-    start = 0
-    while start < len(texts):
-        stop, chars = start + 1, len(texts[start])
-        while (
-            len(texts[start]) <= _ALONE_CHARS
-            and stop < len(texts)
-            and len(texts[stop]) <= _ALONE_CHARS
-            and chars + len(texts[stop]) <= _RUN_CHARS
-        ):
-            chars += len(texts[stop])
-            stop += 1
-        encodings = backend.encode_batch(texts[start:stop], add_special_tokens=False)
-        encoded.extend(encodings if stop == len(texts) else (array("I", encoding.ids) for encoding in encodings))
-        start = stop
-    return encoded
+    run, chars = [], 0
+    for text in texts:
+        if run and (max(len(run[0]), len(text)) > _ALONE_CHARS or chars + len(text) > _RUN_CHARS):
+            encodings = backend.encode_batch(run, add_special_tokens=False)
+            encoded.extend(array("I", encoding.ids) for encoding in encodings)
+            run, chars = [], 0
+        run.append(text)
+        chars += len(text)
+    return encoded + backend.encode_batch(run, add_special_tokens=False)
 
 
 def _batch_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], list[Sized]]:
-    """Encodes a batch of texts without special tokens or truncation, each text's ids an Encoding, array or list. A fast
-    tokenizer that overrides nothing on its call's path, whose backend neither truncates, pads nor changes its
-    special-token split, runs that call as its backend's ``encode_batch`` (:func:`_encode_in_runs`). Any other tokenizer
-    is called once per text, as an override of its call may take only a ``str``."""
+    """Encodes a batch of texts without special tokens or truncation, each text's ids an Encoding, array or list: by
+    :func:`_encode_in_runs` for a fast tokenizer overriding nothing on its call's path whose backend neither truncates,
+    pads nor changes its special-token split, else one call per text, as an override may take only a ``str``."""
     backend = getattr(tokenizer, "backend_tokenizer", None)
     # ``type``, not ``isinstance``: a proxy that reports the wrapped class encodes through its own ``__call__``.
+    cls = type(tokenizer)
     if (
-        all(
-            getattr(type(tokenizer), name, None) is getattr(PreTrainedTokenizerFast, name, None)
-            for name in _FAST_CALL_PATH
-        )
+        all(getattr(cls, name, None) is getattr(PreTrainedTokenizerFast, name, None) for name in _FAST_CALL_PATH)
         and backend.truncation is None
         and backend.padding is None
         and backend.encode_special_tokens == tokenizer.split_special_tokens
@@ -226,13 +213,10 @@ def build_text_batch_processor(
     as_python_lists: bool = False,
 ) -> Callable[[dict[str, list]], pa.Table | dict[str, list]]:
     """Batched map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the
-    typed rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy
-    (``bfd_split`` keeps it, ``bfd`` drops it); ``read_tokens``, for a consumer that reads only each row's first tokens
-    (``bfd``), lets a longer document stop at a line start past them where the tokenizer allows, reading the same ids.
-    Returns the int32 ids and int8 mask ``datasets`` stores, as an Arrow table that replaces the batch: a map removes
-    every input column. ``as_python_lists`` returns Python lists instead, which ``datasets`` types as a row map's: by
-    the input's columns of the same names where it has them, else by their values, as it does for a batch holding an
-    id past int32, which a backend's u32 ids allow."""
+    typed rejection row for empty text. ``truncate=False`` leaves the overflow to the packing strategy; ``read_tokens``,
+    for a consumer that reads only each row's first tokens, lets a longer document stop at a line start past them.
+    Returns an Arrow table of int32 ids and int8 masks that replaces the batch, or Python lists ``datasets`` types as a
+    row map's under ``as_python_lists`` or for a batch holding an id past int32."""
     eos_id = tokenizer.eos_token_id
     add_eos = append_eos and eos_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
@@ -246,7 +230,7 @@ def build_text_batch_processor(
     eos = [eos_id] if add_eos else []
 
     def build_table(row_count: int, pieces_by_row: dict[int, list], id_code: str) -> pa.Table:
-        """The rows' ids, of ``id_code``, an array typecode numpy reads as int32 or int64, and their int8 masks."""
+        """The rows' ids, of array typecode ``id_code`` (int32 or int64), and their int8 masks."""
         rejection = build_rejection_row()
         # Each row's ids go straight into one buffer: the batch never holds a Python int per token at once.
         values, offsets = array(id_code), array("i", [0])
@@ -258,9 +242,7 @@ def build_text_batch_processor(
                 del values[start + cap if cap >= 0 else max(start, len(values) + cap) :]
             values.fromlist(eos if i in pieces_by_row else rejection["input_ids"])
             offsets.append(len(values))
-        ids = pa.ListArray.from_arrays(
-            pa.array(np.frombuffer(offsets, np.int32)), pa.array(np.frombuffer(values, id_code))
-        )
+        ids = pa.ListArray.from_arrays(np.frombuffer(offsets, np.int32), np.frombuffer(values, id_code))
         mask = np.ones(len(values), dtype=np.int8)
         rejected = np.setdiff1d(np.arange(row_count), list(pieces_by_row))
         mask[ids.offsets.to_numpy()[rejected]] = rejection["attention_mask"][0]
@@ -269,13 +251,10 @@ def build_text_batch_processor(
     def process_batch(batch: dict[str, list]) -> pa.Table | dict[str, list]:
         texts = batch.get(text_field) or [None] * len(next(iter(batch.values())))
         kept = [i for i, text in enumerate(texts) if isinstance(text, str) and text]
-        kept_texts = [texts[i] for i in kept]
+        documents = [texts[i] for i in kept]
         encode = _batch_encoder(tokenizer)
-        if by_lines:
-            encoded = encode_line_prefixes(encode, kept_texts, needed)
-        else:
-            encoded = [[ids] for ids in encode(kept_texts)]
-        pieces_by_row = dict(zip(kept, encoded, strict=True))
+        pieces = encode_line_prefixes(encode, documents, needed) if by_lines else [[ids] for ids in encode(documents)]
+        pieces_by_row = dict(zip(kept, pieces, strict=True))
         try:
             table = build_table(len(texts), pieces_by_row, "i")
         except OverflowError:  # An id past int32: int64 ids, as Python lists ``datasets`` types per batch.
