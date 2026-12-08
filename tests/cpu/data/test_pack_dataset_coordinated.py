@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import tempfile
 from typing import get_args
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -191,6 +192,23 @@ def test_an_empty_split_is_refused_by_name(tmp_path, monkeypatch, strategy):
 
 def test_the_pack_runs_exactly_the_strategies_a_bake_accepts():
     assert sorted(_TRL_PACKERS) == sorted(get_args(_PackingStrategy))
+
+
+@pytest.mark.parametrize("strategy", ["bfd", "custom"])
+def test_a_patched_or_added_packer_packs_each_batch(documents, strategy):
+    """Only TRL's own bfd packs in-process; any other entry packs each batch, as TRL's map calls it."""
+    stock = _TRL_PACKERS["bfd"]
+    batches = []
+
+    def _spy(examples, seq_length):
+        batches.append(len(examples))
+        return stock(examples, seq_length)
+
+    with mock.patch.dict(_TRL_PACKERS, {strategy: _spy}):
+        packed = coordinated_pack(documents, _SEQ_LENGTH, strategy, num_proc=1)
+    assert batches == [1000, 1000, 503]
+    reference = pack_dataset(documents, _SEQ_LENGTH, "bfd", map_kwargs={"keep_in_memory": True})
+    assert _rows(packed) == _rows(reference.remove_columns("attention_mask"))
 
 
 def test_an_unknown_strategy_is_refused_by_name(documents):

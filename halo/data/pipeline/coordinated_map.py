@@ -827,7 +827,7 @@ def coordinated_pack(
     def pack_rows(**operation_kwargs) -> Dataset:
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
-        if strategy != "wrapped":
+        if getattr(_TRL_PACKERS[strategy], "func", None) is _pack_bfd:
             return _pack_bfd_in_process(documents, seq_length, strategy, operation_kwargs["cache_file_name"])
         return batch_starts.with_format("arrow").map(
             pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
