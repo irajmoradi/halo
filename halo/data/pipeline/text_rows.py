@@ -185,14 +185,18 @@ def _encode_in_runs(backend: Tokenizer, texts: list[str]) -> list[Encoding | arr
     return encoded + backend.encode_batch(run, add_special_tokens=False)
 
 
+def _uses_stock_fast_call(tokenizer: PreTrainedTokenizer) -> bool:
+    """Whether the tokenizer's own class, not one a proxy reports, overrides none of :data:`_FAST_CALL_PATH`."""
+    cls = type(tokenizer)
+    return all(getattr(cls, name, None) is getattr(PreTrainedTokenizerFast, name, None) for name in _FAST_CALL_PATH)
+
+
 def _batch_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], list[Sized]]:
     """Encodes texts to Encodings, arrays or lists of ids, no special tokens or truncation: :func:`_encode_in_runs`
     for a stock fast tokenizer and backend, else one call per text, as an override may take only a ``str``."""
     backend = getattr(tokenizer, "backend_tokenizer", None)
-    # ``type``, not ``isinstance``: a proxy that reports the wrapped class encodes through its own ``__call__``.
-    cls = type(tokenizer)
     if (
-        all(getattr(cls, name, None) is getattr(PreTrainedTokenizerFast, name, None) for name in _FAST_CALL_PATH)
+        _uses_stock_fast_call(tokenizer)
         and (backend.truncation, backend.padding) == (None, None)
         and backend.encode_special_tokens == tokenizer.split_special_tokens
     ):
@@ -220,9 +224,9 @@ def build_text_batch_processor(
     needed = cap if cap is not None else read_tokens
     # A negative cap cuts from the end, as a list slice does, so it needs every token.
     reads_prefix = needed is not None and needed >= 0
-    by_lines = reads_prefix and supports_line_prefix_encoding(tokenizer)
+    by_lines = reads_prefix and _uses_stock_fast_call(tokenizer) and supports_line_prefix_encoding(tokenizer)
     if reads_prefix and not by_lines:
-        logger.info("The tokenizer encodes whole documents: supports_line_prefix_encoding refuses it.")
+        logger.info("The tokenizer encodes whole documents: an override or supports_line_prefix_encoding refuses it.")
     eos = [eos_id] if add_eos else []
 
     def build_table(

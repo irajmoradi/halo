@@ -210,6 +210,23 @@ def test_processor_says_when_it_encodes_whole_documents(caplog):
     assert "encodes whole documents" not in caplog.text
 
 
+def test_a_tokenizer_overriding_its_call_is_handed_whole_documents():
+    seen = []
+
+    class _RecordingTokenizer(PreTrainedTokenizerFast):
+        def __call__(self, text, *args, **kwargs):
+            seen.append(text)
+            return super().__call__(text, *args, **kwargs)
+
+    tokenizer = _RecordingTokenizer(tokenizer_object=_byte_level_tokenizer().backend_tokenizer, eos_token="</s>")
+    assert supports_line_prefix_encoding(tokenizer)
+    texts = _DOCUMENTS[:40]
+    assert max(len(ids) for ids in tokenizer(texts, add_special_tokens=False)["input_ids"]) > 24
+    seen.clear()
+    build_text_batch_processor(tokenizer, max_length=24)({"text": texts})
+    assert seen == texts
+
+
 @pytest.mark.parametrize("max_length", [-3, 0])
 def test_processor_rows_under_a_cap_below_one_drop_tokens_from_the_end(max_length):
     tokenizer = _byte_level_tokenizer()
