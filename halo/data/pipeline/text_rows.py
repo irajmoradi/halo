@@ -229,8 +229,11 @@ def build_text_batch_processor(
         logger.info("The tokenizer encodes whole documents: supports_line_prefix_encoding refuses it.")
     eos = [eos_id] if add_eos else []
 
-    def build_table(row_count: int, pieces_by_row: dict[int, list], id_code: str) -> pa.Table:
-        """The rows' ids, of array typecode ``id_code`` (int32 or int64), and their int8 masks."""
+    def build_table(
+        row_count: int, pieces_by_row: dict[int, list], id_code: str, cap: int | None, eos: list[int]
+    ) -> pa.Table:
+        """The rows' ids, of array typecode ``id_code`` (int32 or int64), and their int8 masks; ``cap`` and ``eos`` are
+        arguments, as the map's cache key reads the values ``process_batch`` captures but only a function's source."""
         rejection = build_rejection_row()
         # Each row's ids go straight into one buffer: the batch never holds a Python int per token at once.
         values, offsets = array(id_code), array("i", [0])
@@ -256,9 +259,9 @@ def build_text_batch_processor(
         pieces = encode_line_prefixes(encode, documents, needed) if by_lines else [[ids] for ids in encode(documents)]
         pieces_by_row = dict(zip(kept, pieces, strict=True))
         try:
-            table = build_table(len(texts), pieces_by_row, "i")
+            table = build_table(len(texts), pieces_by_row, "i", cap, eos)
         except OverflowError:  # An id past int32: int64 ids, as Python lists ``datasets`` types per batch.
-            return build_table(len(texts), pieces_by_row, "q").to_pydict()
+            return build_table(len(texts), pieces_by_row, "q", cap, eos).to_pydict()
         return table.to_pydict() if as_python_lists else table
 
     return process_batch

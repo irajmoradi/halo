@@ -78,6 +78,27 @@ def test_a_source_column_named_like_an_output_column_keeps_its_type(tmp_path, mo
     assert tokenized["input_ids"] == [tokenizer(text)["input_ids"] + [1] for text in _TEXTS]
 
 
+@pytest.mark.parametrize("pack_sequences", [False, True])
+def test_one_cache_serves_no_rows_of_the_other_eos_setting(tmp_path, monkeypatch, pack_sequences):
+    """With the EOS one more max_length token, both settings keep as many text tokens: only the EOS tells them apart."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    tokenizer = _word_level()
+    rows = {}
+    for append_eos, max_length in ((True, 3), (False, 2)):
+        config = PreprocessingConfig(
+            model_name_or_path="fake/model",
+            mode="text",
+            max_length=max_length,
+            append_eos=append_eos,
+            pack_sequences=pack_sequences,
+            num_proc=1,
+        )
+        rows[append_eos] = tokenize_dataset(Dataset.from_dict({"text": _TEXTS}), tokenizer, config)["input_ids"]
+    full = [tokenizer(text)["input_ids"] for text in _TEXTS]
+    assert rows[False] == (full if pack_sequences else [ids[:2] for ids in full])
+    assert rows[True] == [ids + [1] for ids in rows[False]]
+
+
 def test_ids_past_int32_come_back_as_python_lists():
     """Python ints, which datasets stores as int64 where a batch holds an id past int32, as it did for a row map."""
     tokenizer = _word_level()
