@@ -187,6 +187,12 @@ def _forks_workers() -> bool:
     return (multiprocess.get_start_method(allow_none=True) or multiprocess.get_all_start_methods()[0]) == "fork"
 
 
+def supports_forked_children() -> bool:
+    """Whether this process may fork children and wait for them itself: ``multiprocess`` starts workers by fork and
+    SIGCHLD is not ignored, as while it is the kernel reaps a child before its parent's wait can."""
+    return _forks_workers() and signal.getsignal(signal.SIGCHLD) != signal.SIG_IGN
+
+
 def resolve_picklable_error(error: BaseException) -> BaseException:
     """``error`` when ``ForkingPickler`` rebuilds it, else a ``RuntimeError`` naming its type and message, so a
     process reporting its failure to its parent never has it hidden behind the parent's unpickling error."""
@@ -425,9 +431,8 @@ def _shards_mapped_in_fork_tree(
     each on a slow fork; here each process forks half its shards to a child before mapping its own, so the forks run
     log2-deep. Raises a failed shard's error once the tree is stopped. Forks nothing off the fork start method, for an
     in-process or ``with_rank`` map, or while a shard set of any worker count is cached, which datasets' map loads."""
-    # While SIGCHLD is ignored the kernel reaps the tree's processes before their waits can; datasets' pool copes.
-    forks = _forks_workers() and signal.getsignal(signal.SIGCHLD) != signal.SIG_IGN
-    if not (forks and _maps_in_workers(num_proc) and not op_kwargs.get("with_rank")):
+    # datasets' pool copes with an ignored SIGCHLD, which the fork tree's own waits cannot.
+    if not (supports_forked_children() and _maps_in_workers(num_proc) and not op_kwargs.get("with_rank")):
         yield
         return
     num_proc = min(num_proc, len(dataset))

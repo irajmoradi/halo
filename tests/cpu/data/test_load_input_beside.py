@@ -2,8 +2,10 @@
 fails or dies."""
 
 import os
+import signal
 import types
 
+import multiprocess
 import pytest
 from datasets import Dataset
 
@@ -77,6 +79,26 @@ def test_an_eof_error_of_the_other_load_is_raised_as_it_is(monkeypatch):
     monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", lambda _args: "dataset")
     with pytest.raises(EOFError, match="tokenizer file ended early"):
         prepare_dataset_tool.load_input_beside(types.SimpleNamespace(input="in", test_size=None), _truncated)
+
+
+@pytest.fixture
+def _ignored_sigchld():
+    held = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    yield
+    signal.signal(signal.SIGCHLD, held)
+
+
+@pytest.fixture
+def _spawn_start_method(monkeypatch):
+    monkeypatch.setattr(multiprocess, "get_start_method", lambda allow_none=False: "spawn")
+
+
+@pytest.mark.parametrize("unforkable", ["_spawn_start_method", "_ignored_sigchld"])
+def test_the_input_loads_in_process_where_the_fork_tree_would_not_fork(unforkable, request, monkeypatch):
+    request.getfixturevalue(unforkable)
+    monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", lambda _args: os.getpid())
+    args = types.SimpleNamespace(input="in", test_size=None)
+    assert prepare_dataset_tool.load_input_beside(args, lambda: None) == (None, os.getpid())
 
 
 if __name__ == "__main__":

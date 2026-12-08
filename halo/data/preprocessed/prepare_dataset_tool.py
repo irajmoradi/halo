@@ -30,6 +30,7 @@ from halo.data.pipeline.coordinated_map import (
     ensure_cache_dir,
     resolve_picklable_error,
     scratch_dataset_maps,
+    supports_forked_children,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
@@ -168,7 +169,7 @@ def load_input_beside(args: PrepareDatasetArguments, load_other: Callable[[], An
     """``load_other()`` and :func:`load_input_dataset`'s split set, loaded at once: the input in a forked process that
     sends it back, a prepared dataset pickling as the paths of its cache files. Each load keeps one core busy for
     seconds; one after the other where fork is unavailable."""
-    if "fork" not in multiprocess.get_all_start_methods():
+    if not supports_forked_children():
         return load_other(), load_input_dataset(args)
     context = multiprocess.get_context("fork")
     receiver, sender = context.Pipe(duplex=False)
