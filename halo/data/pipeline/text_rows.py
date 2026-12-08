@@ -2,13 +2,13 @@
 
 import functools
 import logging
-import operator
 from array import array
 from collections.abc import Callable
 from typing import Any
 
 import numpy as np
 import pyarrow as pa
+from tokenizers import Tokenizer
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.data.chat_render import (
@@ -38,6 +38,11 @@ _FAST_CALL_PATH = (
     "set_truncation_and_padding",
     "_convert_encoding",
 )
+# Characters per ``encode_batch`` call, whose Encodings hold tens of bytes a token until their ids are copied out:
+# above a typical batch of web documents, which encodes fastest in one call.
+_RUN_CHARS = 1 << 23
+# A text longer than this encodes alone, faster than among others.
+_ALONE_CHARS = 1 << 20
 
 _TEXT_RENDER_KNOBS = (
     "conversation_field",
@@ -170,11 +175,32 @@ def build_chat_row_processor(
     return process_row
 
 
-def _batch_encoder(tokenizer: PreTrainedTokenizer) -> tuple[Callable[[list[str]], list], Callable[[Any], list[int]]]:
-    """Encodes a batch of texts without special tokens or truncation, and reads one result's ids. A fast tokenizer that
-    overrides nothing on its call's path, whose backend neither truncates, pads nor changes its special-token split,
-    runs that call as the backend's ``encode_batch``, whose Encodings hold their ids in Rust until a row reads them.
-    Any other tokenizer is called once per text, as an override of its call may take only a ``str``."""
+def _encode_in_runs(backend: Tokenizer, id_code: str, texts: list[str]) -> list[array]:
+    """Each text's ids as an ``id_code`` array, from ``encode_batch`` over runs of texts of at most :data:`_RUN_CHARS`
+    characters, a text past :data:`_ALONE_CHARS` alone; a run's Encodings are freed before the next run encodes."""
+    ids: list[array] = []
+    start = 0
+    while start < len(texts):
+        stop, chars = start + 1, len(texts[start])
+        while (
+            len(texts[start]) <= _ALONE_CHARS
+            and stop < len(texts)
+            and len(texts[stop]) <= _ALONE_CHARS
+            and chars + len(texts[stop]) <= _RUN_CHARS
+        ):
+            chars += len(texts[stop])
+            stop += 1
+        encodings = backend.encode_batch(texts[start:stop], add_special_tokens=False)
+        ids.extend(array(id_code, encoding.ids) for encoding in encodings)
+        start = stop
+    return ids
+
+
+def _batch_encoder(tokenizer: PreTrainedTokenizer, id_code: str) -> Callable[[list[str]], list[array]]:
+    """Encodes a batch of texts without special tokens or truncation, each text's ids an ``id_code`` array. A fast
+    tokenizer that overrides nothing on its call's path, whose backend neither truncates, pads nor changes its
+    special-token split, runs that call as its backend's ``encode_batch`` (:func:`_encode_in_runs`). Any other tokenizer
+    is called once per text, as an override of its call may take only a ``str``."""
     backend = getattr(tokenizer, "backend_tokenizer", None)
     # ``type``, not ``isinstance``: a proxy that reports the wrapped class encodes through its own ``__call__``.
     if (
@@ -186,10 +212,10 @@ def _batch_encoder(tokenizer: PreTrainedTokenizer) -> tuple[Callable[[list[str]]
         and backend.padding is None
         and backend.encode_special_tokens == tokenizer.split_special_tokens
     ):
-        return functools.partial(backend.encode_batch, add_special_tokens=False), operator.attrgetter("ids")
+        return functools.partial(_encode_in_runs, backend, id_code)
     return lambda texts: [
-        tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts
-    ], list
+        array(id_code, tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]) for text in texts
+    ]
 
 
 def _has_ids_past_int32(tokenizer: PreTrainedTokenizer) -> bool:
@@ -234,11 +260,11 @@ def build_text_batch_processor(
         texts = batch.get(text_field) or [None] * len(next(iter(batch.values())))
         kept = [i for i, text in enumerate(texts) if isinstance(text, str) and text]
         kept_texts = [texts[i] for i in kept]
-        encode, read_ids = _batch_encoder(tokenizer)
+        encode = _batch_encoder(tokenizer, id_code)
         if by_lines:
             encoded = encode_line_prefixes(encode, kept_texts, needed)
         else:
-            encoded = [[encoding] for encoding in encode(kept_texts)] if kept else []
+            encoded = [[ids] for ids in encode(kept_texts)]
         rejection = build_rejection_row()
         pieces_by_row = dict(zip(kept, encoded, strict=True))
         # Each row's ids go straight into one buffer: the batch never holds a Python int per token at once.
@@ -246,7 +272,7 @@ def build_text_batch_processor(
         for i in range(len(texts)):
             start = len(values)
             for piece in pieces_by_row.get(i, ()):
-                values.fromlist(read_ids(piece))
+                values.extend(piece)
             if cap is not None:
                 del values[start + cap if cap >= 0 else max(start, len(values) + cap) :]
             values.fromlist(eos if i in pieces_by_row else rejection["input_ids"])

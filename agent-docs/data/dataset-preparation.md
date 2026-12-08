@@ -274,11 +274,13 @@ width of `input_ids` (`int32`).
 A map's callable is pickled once per map, not per worker task (`_PickledOnceCallable`,
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
 rows and 50 s as packed text. Under the fork start method it is not pickled at all: the workers fork inside the map
-and read it from memory, so none rebuilds a captured tokenizer. Raw text is encoded a batch per tokenizer call; a stock
-fast tokenizer is called through its backend's `encode_batch`, and each row's ids go straight into an `int32` buffer
-(`halo/data/pipeline/text_rows.py`). Its rows are dealt to the workers in turn (`deal_rows`), every 1024th row from
-each start, so no worker's shard is a stretch of long documents; the tokenized split reads back in order through an
-indices mapping. A dealt map's shards are mapped in a fork tree that writes the shard files `datasets`' multi-worker
+and read it from memory, so none rebuilds a captured tokenizer. Raw text is encoded a batch at a time. A stock fast
+tokenizer is called through its backend's `encode_batch`, in calls of at most 8 Mi characters (a document over 1 Mi
+characters alone), and each row's ids go straight into an `int32` buffer (`halo/data/pipeline/text_rows.py`); a batch
+holding an id past `int32` is returned as `int64` lists instead. Any other tokenizer is called once per document, as an
+override of its call may take only a `str`. Its rows are dealt to the workers in turn (`deal_rows`), every 1024th row
+from each start, so no worker's shard is a stretch of long documents; the tokenized split reads back in order through
+an indices mapping. A dealt map's shards are mapped in a fork tree that writes the shard files `datasets`' multi-worker
 map would write, which that map then loads; a failing shard raises its own exception in the caller. Rejection rows of
 integer-list ids are judged in Arrow, in-process, from list offsets and first mask values.
 

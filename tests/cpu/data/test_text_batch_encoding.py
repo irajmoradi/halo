@@ -8,6 +8,7 @@ from datasets import Dataset, Features, List, Value
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
+from halo.data.pipeline import text_rows
 from halo.data.pipeline.text_rows import build_text_batch_processor
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
@@ -87,6 +88,33 @@ def test_ids_past_int32_come_back_as_python_lists():
         "input_ids": [[2, 2**31, 1], [2**31, 2, 6, 1], [4, 2**31, 1]],
         "attention_mask": [[1] * 3, [1] * 4, [1] * 3],
     }
+
+
+class _RecordingBackend:
+    """A fast tokenizer's backend that records the text lengths of each ``encode_batch`` call."""
+
+    def __init__(self, backend: Tokenizer):
+        self.backend, self.calls = backend, []
+
+    def __getattr__(self, name):
+        return getattr(self.backend, name)
+
+    def encode_batch(self, texts, **kwargs):
+        self.calls.append([len(text) for text in texts])
+        return self.backend.encode_batch(texts, **kwargs)
+
+
+def test_a_batch_encodes_in_runs_of_bounded_characters_a_long_document_alone(monkeypatch):
+    """A run's Encodings are all held until their ids are read, so a batch of long documents encodes run by run."""
+    monkeypatch.setattr(text_rows, "_RUN_CHARS", 40)
+    monkeypatch.setattr(text_rows, "_ALONE_CHARS", 20)
+    tokenizer = _word_level()
+    texts = ["hello world"] * 4 + ["hello hello hello hello h"] + ["world"] * 3
+    expected = [tokenizer(text)["input_ids"] + [1] for text in texts]
+    recorder = tokenizer._tokenizer = _RecordingBackend(tokenizer._tokenizer)
+    rows = build_text_batch_processor(tokenizer, max_length=64, truncate=False)({"text": texts})
+    assert recorder.calls == [[11, 11, 11], [11], [25], [5, 5, 5]]
+    assert rows["input_ids"].to_pylist() == expected
 
 
 if __name__ == "__main__":
