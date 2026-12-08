@@ -58,8 +58,8 @@ bit-identical, both `input_ids` and `seq_lengths`.
 10. The prepare tool freezes its import-time objects out of the garbage collector, so no full collection in the
     bake or its forked workers rescans them.
 11. Under the same conditions the prepare tool loads the input dataset in a forked process while it loads the
-    tokenizer. The process sends the prepared dataset back as the paths of its cache files; a failed load prints its
-    traceback there and raises in the tool.
+    tokenizer. The process sends the prepared dataset back as the paths of its cache files, with its log records for
+    the tool to log; a failed load prints its traceback there and raises in the tool.
 
 ## Result
 
@@ -102,6 +102,8 @@ Nothing.
 - Under the spawn start method, workers still receive the pickled callable, once per map.
 - The fork tree and the overlapped input load run only under the fork start method with SIGCHLD at its default
   action, the tree only for a dealt map with no shard set of that map cached; otherwise the bake runs as before.
+- The overlapped load runs `load_input_dataset` in the loading process: a mock patched over it records its calls
+  there, not in the tool, and a warning it raises is not issued again. Its log records are.
 - The direct `encode_batch` call covers a stock fast tokenizer whose backend neither truncates, pads nor splits
   special tokens differently; gigatoken and custom tokenizers are called once per document, as at the base.
 - `bfd_split` at `max_length` 1 peaks higher in memory than the base (2.1 GB against 1.5 GB on 10,000 rows), though
