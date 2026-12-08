@@ -3,6 +3,7 @@
 the gate refuses tokenizers whose split could join a line to the next, and a bfd bake packs the same rows."""
 
 import functools
+import json
 import logging
 import random
 
@@ -79,6 +80,14 @@ def _sentencepiece_tokenizer(normalizer=_META_SPACE, train_split: str = "\n") ->
     return PreTrainedTokenizerFast(tokenizer_object=tokenizer, eos_token="</s>")
 
 
+def _thinned_byte_level_tokenizer(ignore_merges: bool) -> PreTrainedTokenizerFast:
+    """Every other merge dropped, so a word in the vocabulary the merges left no longer reach encodes whole only under
+    ``ignore_merges``, as Tekken's does."""
+    state = json.loads(_byte_level_tokenizer().backend_tokenizer.to_str())
+    state["model"].update(ignore_merges=ignore_merges, merges=state["model"]["merges"][::2])
+    return PreTrainedTokenizerFast(tokenizer_object=Tokenizer.from_str(json.dumps(state)), eos_token="</s>")
+
+
 def test_gate_accepts_gpt_style_splits_and_sentencepiece_bpe():
     assert supports_line_prefix_encoding(_byte_level_tokenizer(_TEKKEN))
     assert supports_line_prefix_encoding(_byte_level_tokenizer(_CL100K))
@@ -105,6 +114,33 @@ def test_gate_refuses_splits_that_can_join_lines(tokenizer):
     assert not supports_line_prefix_encoding(tokenizer())
 
 
+def test_gate_refuses_sentencepiece_bpe_that_ignores_merges():
+    """A cut piece that is itself a token encodes whole, though the uncut document runs the merges that split it."""
+    vocab = {"a": 0, "c": 1, "\n": 2, "a\n": 3, "aaaa\n": 4}
+    tokenizer = Tokenizer(BPE(vocab, [("a", "\n")], ignore_merges=True))
+    tokenizer.normalizer = _META_SPACE
+    tokenizer.pre_tokenizer = pre_tokenizers.Split(" ", behavior="merged_with_previous")
+    fast = PreTrainedTokenizerFast(tokenizer_object=tokenizer)
+
+    def encode(texts):
+        return fast(texts, add_special_tokens=False)["input_ids"]
+
+    assert encode(["aaaa\nc"]) == [[0, 0, 0, 3, 1]]
+    assert encode_line_prefixes(encode, ["aaaa\nc"], 1) == [[[4]]]
+    assert not supports_line_prefix_encoding(fast)
+    fast.backend_tokenizer.model.ignore_merges = False
+    assert encode_line_prefixes(encode, ["aaaa\nc"], 1) == [[[0, 0, 0, 3]]]
+    assert supports_line_prefix_encoding(fast)
+
+
+def test_ignore_merges_changes_the_thinned_byte_level_ids():
+    """The byte-level gate accepts ``ignore_merges``, whose effect here keeps its prefix test from passing vacuously:
+    the cut falls between regex words, each encoded alone, so a word encoded whole changes no id across it."""
+    ignoring, merging = _thinned_byte_level_tokenizer(True), _thinned_byte_level_tokenizer(False)
+    assert supports_line_prefix_encoding(ignoring)
+    assert ignoring(_DOCUMENTS)["input_ids"] != merging(_DOCUMENTS)["input_ids"]
+
+
 def test_gate_refuses_a_custom_python_pre_tokenizer():
     class _Lines:
         def pre_tokenize(self, pretok):
@@ -127,6 +163,7 @@ def test_gate_refuses_a_tokenizer_without_a_rust_backend():
     [
         functools.partial(_byte_level_tokenizer, _TEKKEN),
         functools.partial(_byte_level_tokenizer, _CL100K),
+        functools.partial(_thinned_byte_level_tokenizer, True),
         _sentencepiece_tokenizer,
     ],
 )

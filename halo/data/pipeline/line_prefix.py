@@ -70,13 +70,14 @@ def _is_newline_free_literal(state: dict | None, kind: str) -> bool:
 
 
 def _is_bpe_merging_nothing_onto_a_newline(backend: Tokenizer) -> bool:
-    """A BPE model whose vocabulary holds the newline and no token with a newline followed by anything but a newline:
-    every merge forms a vocabulary token, so none joins a line end to the next line's first character."""
+    """A BPE model that merges every word, whose vocabulary holds the newline and no token with a newline followed by
+    anything but a newline: every merge forms a vocabulary token, so none joins a line end to the next line's first
+    character. ``ignore_merges`` would emit a cut piece that is itself a token whole, where the document merges."""
     model = backend.model
     if not isinstance(model, BPE) or model.continuing_subword_prefix or model.end_of_word_suffix:
         return False
     vocab = backend.get_vocab()
-    return "\n" in vocab and not any("\n" in token.rstrip("\n") for token in vocab)
+    return not model.ignore_merges and "\n" in vocab and not any("\n" in token.rstrip("\n") for token in vocab)
 
 
 def supports_line_prefix_encoding(tokenizer: PreTrainedTokenizer) -> bool:
