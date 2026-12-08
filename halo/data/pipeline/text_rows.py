@@ -34,8 +34,7 @@ _FAST_CALL_PATH = (
     *("__call__", "_get_padding_truncation_strategies", "_switch_to_input_mode", "_encode_plus"),
     *("set_truncation_and_padding", "_convert_encoding"),
 )
-# Characters per ``encode_batch`` call, whose Encodings hold tens of bytes a token until their ids are copied out:
-# above a typical batch of web documents, which encodes fastest in one call.
+# Characters per ``encode_batch`` call, bounding its Encodings (tens of bytes a token); a typical batch fits in one.
 _RUN_CHARS = 1 << 23
 # A text longer than this encodes alone, faster than among others.
 _ALONE_CHARS = 1 << 20
@@ -187,16 +186,14 @@ def _encode_in_runs(backend: Tokenizer, texts: list[str]) -> list[Encoding | arr
 
 
 def _batch_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], list[Sized]]:
-    """Encodes a batch of texts without special tokens or truncation, each text's ids an Encoding, array or list: by
-    :func:`_encode_in_runs` for a fast tokenizer overriding nothing on its call's path whose backend neither truncates,
-    pads nor changes its special-token split, else one call per text, as an override may take only a ``str``."""
+    """Encodes texts to Encodings, arrays or lists of ids, no special tokens or truncation: :func:`_encode_in_runs`
+    for a stock fast tokenizer and backend, else one call per text, as an override may take only a ``str``."""
     backend = getattr(tokenizer, "backend_tokenizer", None)
     # ``type``, not ``isinstance``: a proxy that reports the wrapped class encodes through its own ``__call__``.
     cls = type(tokenizer)
     if (
         all(getattr(cls, name, None) is getattr(PreTrainedTokenizerFast, name, None) for name in _FAST_CALL_PATH)
-        and backend.truncation is None
-        and backend.padding is None
+        and (backend.truncation, backend.padding) == (None, None)
         and backend.encode_special_tokens == tokenizer.split_special_tokens
     ):
         return functools.partial(_encode_in_runs, backend)
@@ -231,8 +228,7 @@ def build_text_batch_processor(
     def build_table(
         row_count: int, pieces_by_row: dict[int, list], id_code: str, cap: int | None, eos: list[int]
     ) -> pa.Table:
-        """The rows' ids, of array typecode ``id_code`` (int32 or int64), and their int8 masks; ``cap`` and ``eos`` are
-        arguments, as the map's cache key reads the values ``process_batch`` captures but only a function's source."""
+        """Rows of ``id_code`` ids and int8 masks; ``cap`` and ``eos`` are arguments so the cache key sees them."""
         rejection = build_rejection_row()
         # Each row's ids go straight into one buffer: the batch never holds a Python int per token at once.
         values, offsets = array(id_code), array("i", [0])

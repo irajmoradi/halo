@@ -175,8 +175,7 @@ def _require_forked_callable(cache_key: str) -> Callable:
     wrapper = _forked_callables.get(cache_key)
     if wrapper is None:
         raise RuntimeError(
-            f"A map worker holds no callable for {cache_key}: its pool was forked before the map built it. "
-            f"Start the pool inside the map, as datasets does, or use a start method other than fork."
+            f"No map callable for {cache_key}: the pool was forked before the map built it. Start it inside the map."
         )
     return wrapper._fn
 
@@ -422,16 +421,14 @@ def _shards_mapped_in_fork_tree(
     """Maps the shards of datasets' multi-worker map into the cache files it then loads, each process forking half its
     shards to a child before mapping its own, so the forks run log2-deep; raises a failed shard's error. Forks nothing
     without :func:`supports_forked_children`, for an in-process or ``with_rank`` map, or while any shard is cached."""
-    if not (supports_forked_children() and _maps_in_workers(num_proc) and not op_kwargs.get("with_rank")):
+    prefix, extension = os.path.splitext(cache_file_name)
+    forks = supports_forked_children() and _maps_in_workers(num_proc) and not op_kwargs.get("with_rank")
+    if not forks or glob.glob(f"{glob.escape(prefix)}*{extension}"):
         yield
         return
     num_proc = min(num_proc, len(dataset))
-    prefix, extension = os.path.splitext(cache_file_name)
     # datasets' map sets this for its workers and restores it only around its own pool.
     with env_pinned("TOKENIZERS_PARALLELISM", "false"):
-        if glob.glob(f"{glob.escape(prefix)}*{extension}"):
-            yield
-            return
         pipes, held, root = [], [], None
         try:
             for _ in range(num_proc + 1):  # a report pipe per shard, so none interleave, then the tree's lifeline
@@ -471,8 +468,7 @@ def _dealt_map(
         mapped = dealt.map(fn, desc=desc, **op_kwargs, **kwargs)
     if len(mapped) != len(dataset):
         raise ValueError(
-            f"{operation_name} deals its rows (deal_rows=True) and wrote {len(mapped)} rows for {len(dataset)}: "
-            f"a dealt map writes one row per input row. Map without deal_rows."
+            f"{operation_name} wrote {len(mapped)} rows for {len(dataset)}: deal_rows needs one row per input row."
         )
     return _read_through(mapped, _dealt_positions(len(dataset), _DEAL_STRIDE), "dealt back")
 
@@ -507,9 +503,7 @@ def _cached_map_or_filter(
         )
     reject_self_capturing_fn(fn, num_proc, operation_name)
     if deal_rows and op_kwargs.get("with_indices"):
-        raise ValueError(
-            f"{operation_name} reads a dealt row's place in the deal as its index: drop deal_rows or with_indices."
-        )
+        raise ValueError(f"{operation_name} reads a dealt row's place as its index: drop deal_rows or with_indices.")
     # A map given ``features`` types every column by them.
     pinned = op_kwargs.get("features") if operation == "map" else None
     json_typed = operation == "map" and pinned is None and has_json_columns(dataset)

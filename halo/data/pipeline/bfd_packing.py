@@ -1,6 +1,5 @@
 """Best-fit-decreasing packing of token-list rows, row for row TRL's batched ``pack_dataset`` with ``_pack_bfd``: bins
-are found from the row lengths alone by bisecting a sorted list of free spaces, not TRL's segment tree walked in
-Python, and each kept token is copied once, from its own chunk into a group of packed rows."""
+come from row lengths alone, bisecting sorted free spaces, and each kept token is copied once into a packed group."""
 
 import bisect
 from collections import defaultdict, deque
