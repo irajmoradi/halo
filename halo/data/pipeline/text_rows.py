@@ -29,6 +29,16 @@ from halo.models.introspection.context_window import is_bounded_length
 
 logger = logging.getLogger(__name__)
 
+# What a fast tokenizer's call runs around its backend's ``encode_batch``: an override of any of them may change ids.
+_FAST_CALL_PATH = (
+    "__call__",
+    "_get_padding_truncation_strategies",
+    "_switch_to_input_mode",
+    "_encode_plus",
+    "set_truncation_and_padding",
+    "_convert_encoding",
+)
+
 _TEXT_RENDER_KNOBS = (
     "conversation_field",
     "system_prompt",
@@ -161,15 +171,17 @@ def build_chat_row_processor(
 
 
 def _batch_encoder(tokenizer: PreTrainedTokenizer) -> tuple[Callable[[list[str]], list], Callable[[Any], list[int]]]:
-    """Encodes a batch of texts without special tokens or truncation, and reads one result's ids. A stock fast tokenizer
-    whose backend neither truncates, pads nor changes its special-token split runs that call as the backend's
-    ``encode_batch``, whose Encodings hold their ids in Rust until a row reads them. Any other tokenizer is called once
-    per text, as an override of its call may take only a ``str``."""
+    """Encodes a batch of texts without special tokens or truncation, and reads one result's ids. A fast tokenizer that
+    overrides nothing on its call's path, whose backend neither truncates, pads nor changes its special-token split,
+    runs that call as the backend's ``encode_batch``, whose Encodings hold their ids in Rust until a row reads them.
+    Any other tokenizer is called once per text, as an override of its call may take only a ``str``."""
     backend = getattr(tokenizer, "backend_tokenizer", None)
     # ``type``, not ``isinstance``: a proxy that reports the wrapped class encodes through its own ``__call__``.
     if (
-        getattr(type(tokenizer), "_encode_plus", None) is PreTrainedTokenizerFast._encode_plus
-        and type(tokenizer).__call__ is PreTrainedTokenizerFast.__call__
+        all(
+            getattr(type(tokenizer), name, None) is getattr(PreTrainedTokenizerFast, name, None)
+            for name in _FAST_CALL_PATH
+        )
         and backend.truncation is None
         and backend.padding is None
         and backend.encode_special_tokens == tokenizer.split_special_tokens

@@ -9,7 +9,7 @@ from transformers import PreTrainedTokenizerFast
 from halo.data.pipeline.text_rows import build_text_batch_processor
 
 _VOCAB = {"[UNK]": 0, "</s>": 1, "hello": 2, "world": 3, "HELLO": 4, "WORLD": 5, "tab": 6}
-_TEXTS = ["hello world", "world\thello tab", "HELLO world", "tab\ttab", "hello"]
+_TEXTS = ["hello world", "world\thello tab", "HELLO world", "tab\ttab", "hello", "odd hello</s>world"]
 
 
 def _word_level(cls: type[PreTrainedTokenizerFast] = PreTrainedTokenizerFast, vocab=None) -> PreTrainedTokenizerFast:
@@ -34,7 +34,23 @@ class _StrEncodePlus(PreTrainedTokenizerFast):
         return super()._encode_plus(text, *args, **kwargs)
 
 
-@pytest.mark.parametrize("cls", [_StrCall, _StrEncodePlus])
+class _DropsUnknown(PreTrainedTokenizerFast):
+    """Drops id 0 from what the backend returned."""
+
+    def _convert_encoding(self, encoding, **kwargs):
+        converted, encodings = super()._convert_encoding(encoding, **kwargs)
+        converted["input_ids"] = [[i for i in ids if i != 0] for ids in converted["input_ids"]]
+        return converted, encodings
+
+
+class _SplitsSpecialTokens(PreTrainedTokenizerFast):
+    """Splits special tokens in each call, through the input-mode hook."""
+
+    def _switch_to_input_mode(self):
+        self.split_special_tokens = True
+
+
+@pytest.mark.parametrize("cls", [_StrCall, _StrEncodePlus, _DropsUnknown, _SplitsSpecialTokens])
 def test_rows_are_the_tokenizer_call_on_each_document(cls):
     tokenizer = _word_level(cls)
     rows = build_text_batch_processor(tokenizer, max_length=64, truncate=False)({"text": _TEXTS})
