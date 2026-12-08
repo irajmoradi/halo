@@ -177,12 +177,13 @@ def load_input_beside(args: PrepareDatasetArguments, load_other: Callable[[], An
     sender.close()
     try:
         other = load_other()
-        dataset = receiver.recv()
-    except EOFError:
-        child.join()
-        raise RuntimeError(
-            f"The process loading {args.input} exited with code {child.exitcode} before sending it back."
-        ) from None
+        try:
+            dataset = receiver.recv()
+        except EOFError:
+            child.join()
+            raise RuntimeError(
+                f"The process loading {args.input} exited with code {child.exitcode} before sending it back."
+            ) from None
     except BaseException:
         child.kill()
         raise

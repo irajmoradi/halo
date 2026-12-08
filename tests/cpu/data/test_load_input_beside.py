@@ -70,5 +70,14 @@ def test_a_failure_that_cannot_be_rebuilt_arrives_as_its_type_and_message(monkey
         prepare_dataset_tool.load_input_beside(types.SimpleNamespace(input="in", test_size=None), lambda: None)
 
 
+def test_an_eof_error_of_the_other_load_is_raised_as_it_is(monkeypatch):
+    def _truncated():
+        raise EOFError("tokenizer file ended early")
+
+    monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", lambda _args: "dataset")
+    with pytest.raises(EOFError, match="tokenizer file ended early"):
+        prepare_dataset_tool.load_input_beside(types.SimpleNamespace(input="in", test_size=None), _truncated)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
