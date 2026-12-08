@@ -252,7 +252,8 @@ def build_text_batch_processor(
         return pa.table({"input_ids": ids, "attention_mask": pa.ListArray.from_arrays(ids.offsets, pa.array(mask))})
 
     def process_batch(batch: dict[str, list]) -> pa.Table | dict[str, list]:
-        texts = batch.get(text_field) or [None] * len(next(iter(batch.values())))
+        texts = batch.get(text_field)
+        texts = [None] * len(next(iter(batch.values()))) if texts is None else list(texts)
         kept = [i for i, text in enumerate(texts) if isinstance(text, str) and text]
         documents = [texts[i] for i in kept]
         encode = _batch_encoder(tokenizer)

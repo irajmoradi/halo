@@ -99,6 +99,14 @@ def test_one_cache_serves_no_rows_of_the_other_eos_setting(tmp_path, monkeypatch
     assert rows[True] == [ids + [1] for ids in rows[False]]
 
 
+def test_a_numpy_formatted_input_tokenizes_as_a_python_one(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    dataset = Dataset.from_dict({"text": [*_TEXTS, ""]})
+    config = PreprocessingConfig(model_name_or_path="fake/model", mode="text", max_length=64, num_proc=1)
+    numpy_rows = tokenize_dataset(dataset.with_format("numpy"), _word_level(), config)
+    assert numpy_rows.with_format(None)[:] == tokenize_dataset(dataset, _word_level(), config)[:]
+
+
 def test_ids_past_int32_come_back_as_python_lists():
     """Python ints, which datasets stores as int64 where a batch holds an id past int32, as it did for a row map."""
     tokenizer = _word_level()
