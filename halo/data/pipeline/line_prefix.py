@@ -42,8 +42,7 @@ def _is_line_split_pre_tokenizer(state: dict) -> bool:
         and split["behavior"] == "Isolated"
         and not split["invert"]
         and byte_level["type"] == "ByteLevel"
-        and not byte_level["use_regex"]
-        and not byte_level["add_prefix_space"]
+        and not (byte_level["use_regex"] or byte_level["add_prefix_space"])
     )
 
 
@@ -60,21 +59,13 @@ def _is_split_at_every_line_start(pre_tokenizer: PreTokenizer) -> bool:
     return True
 
 
-def _is_newline_free_replace(state: dict) -> bool:
-    """Replace steps, sequences of them included, each rewriting a non-empty literal to a non-empty one, neither
-    holding a newline: none joins a line end to the next line or moves a newline onto it."""
+def _is_newline_free(state: dict, step: str) -> bool:
+    """``step`` (Replace or Split) steps, sequences of them included, each at a non-empty literal, a Replace's content
+    non-empty too, neither holding a newline: none joins a line end to the next line or moves a newline onto it."""
     if state["type"] == "Sequence":
-        return all(map(_is_newline_free_replace, state["normalizers"]))
-    literals = (state["pattern"].get("String"), state["content"]) if state["type"] == "Replace" else (None,)
-    return all(literal and "\n" not in literal for literal in literals)
-
-
-def _is_newline_free_split(state: dict) -> bool:
-    """Split steps, sequences of them included, each at a non-empty literal holding no newline."""
-    if state["type"] == "Sequence":
-        return all(map(_is_newline_free_split, state["pretokenizers"]))
-    literal = state["pattern"].get("String") if state["type"] == "Split" else None
-    return bool(literal) and "\n" not in literal
+        return all(_is_newline_free(part, step) for part in state.get("normalizers", state.get("pretokenizers")))
+    literal = state["pattern"].get("String") if state["type"] == step else None
+    return all(text and "\n" not in text for text in (literal, state.get("content", literal)))
 
 
 def _is_bpe_merging_nothing_onto_a_newline(backend: Tokenizer) -> bool:
@@ -105,8 +96,8 @@ def supports_line_prefix_encoding(tokenizer: PreTrainedTokenizer) -> bool:
     if normalizer is None and pre_tokenizer is not None and _is_line_split_pre_tokenizer(pre_tokenizer):
         return _is_split_at_every_line_start(backend.pre_tokenizer)
     return (
-        (normalizer is None or _is_newline_free_replace(normalizer))
-        and (pre_tokenizer is None or _is_newline_free_split(pre_tokenizer))
+        (normalizer is None or _is_newline_free(normalizer, "Replace"))
+        and (pre_tokenizer is None or _is_newline_free(pre_tokenizer, "Split"))
         and _is_bpe_merging_nothing_onto_a_newline(backend)
     )
 
