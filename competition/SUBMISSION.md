@@ -63,18 +63,18 @@ bit-identical, both `input_ids` and `seq_lengths`.
 
 ## Result
 
-Rows per second over the row's pinned 100,000-document FineWeb-Edu sample, 16 map workers on 16 pinned CPUs: 3,257.1
-at `base_commit` and 7,044.7 with the change, 2.163x. Both sides ran in one Modal CPU container, 3 interleaved repeats
+Rows per second over the row's pinned 100,000-document FineWeb-Edu sample, 16 map workers on 16 pinned CPUs: 3,960.7
+at `base_commit` and 8,556.5 with the change, 2.160x. Both sides ran in one Modal CPU container, 3 interleaved repeats
 each after a warm-up launch, and every check passed (inputs, batch_digests, cold_launches, whole_launch). The row has no
-seed. This is the median of five runs of the submitted code in five fresh containers (2.085x, 2.119x, 2.163x, 2.225x,
-2.263x), not the best of them.
+seed. The result is the median of five runs of the submitted code in five fresh containers (2.109x, 2.124x, 2.160x,
+2.167x, 2.223x), not the best of them.
 
-- whole sample: 3,257.1 at the base, 7,044.7 with the change, in rows/s
+- whole sample: 3,960.7 at the base, 8,556.5 with the change, in rows/s
 
-The same code on `mistral-small-4-tokenization-cpu16` went from 3,393,718.7 to 6,183,747.5 text-tokens/s (1.822x),
-again the median of five containers (1.710x to 1.946x). On `gemma4-26b-a4b-data-processing-cpu16` it ran 2.578x, the
-median of five containers (2.507x to 2.674x). The other models' data-processing rows, one run each: nemotron-3.5-lightning
-2.423x, gpt-oss-20b 2.278x, muse-glimmer-30b 2.236x, muse-spark-open 2.196x, inkling2-small 2.140x, qwen3-4b 2.091x.
+The same code on `mistral-small-4-tokenization-cpu16` went from 4,622,126.7 to 8,095,305.9 text-tokens/s (1.751x),
+again the median of five containers (1.614x to 1.915x). The other models' data-processing rows, each the median of five
+containers: gemma4-26b-a4b 2.505x, nemotron-3.5-lightning 2.327x, inkling2-small 2.272x, gpt-oss-20b 2.253x,
+muse-glimmer-30b 2.252x and qwen3-4b 2.002x.
 
 ## How to reproduce
 
@@ -83,7 +83,7 @@ python scripts/benchmarks/reference/compare.py measure mistral-small-4-data-proc
 ```
 
 No GPU. Measured on Modal CPU containers (24 vCPU, 32 GB) in the competition image, with 16 CPUs pinned by the kit.
-The median launch took 38.7 s with the change and 55.3 s at `base_commit`. The full comparison is
+The median launch took 31.5 s with the change and 44.0 s at `base_commit`. The full comparison is
 `compare.py run mistral-small-4-data-processing-cpu16 --base <base_commit>`.
 
 ## What it builds on

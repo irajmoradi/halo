@@ -1,0 +1,125 @@
+nemotron-3.5-lightning-data-processing-cpu16: base b33183caa566, head 69da16461ec3
+CPU only: 16 map workers on CPUs 0-15
+point                          base rows/s         head rows/s  speedup  checks
+whole sample                       3,574.6             8,319.5    2.327  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 2.327 (+132.7%, 1 points outside noise)
+
+result:
+  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: rows/s
+  repeats: 3
+  baseline: 3574.6
+  value: 8319.5
+  conditions: 'reference row nemotron-3.5-lightning-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only,
+    16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base b33183caa566f75af85d7d9d71b53f28ac91bd47, gain 2.3274 (+132.74%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
+    head''s warm-up launch: whole sample 48.5/31.0, 30.8. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 16.0/17.5. The head''s warm-up launch in the clock over its measured median: whole sample 1.00. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.73/0.75 by process tree, -/- by cgroup.'
+  points:
+  - label: whole sample
+    baseline: 3574.6
+    value: 8319.5
+
+gpt-oss-20b-data-processing-cpu16: base b33183caa566, head 69da16461ec3
+CPU only: 16 map workers on CPUs 0-15
+point                          base rows/s         head rows/s  speedup  checks
+whole sample                       3,283.6             7,399.2    2.253  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 2.253 (+125.3%, 1 points outside noise)
+
+result:
+  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: rows/s
+  repeats: 3
+  baseline: 3283.6
+  value: 7399.2
+  conditions: 'reference row gpt-oss-20b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
+    workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base b33183caa566f75af85d7d9d71b53f28ac91bd47, gain 2.2533 (+125.33%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
+    head''s warm-up launch: whole sample 57.4/39.4, 48.2. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 16.9/18.0. The head''s warm-up launch in the clock over its measured median: whole sample 1.17. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.67/0.75 by process tree, -/- by cgroup.'
+  points:
+  - label: whole sample
+    baseline: 3283.6
+    value: 7399.2
+
+inkling2-small-data-processing-cpu16: base b33183caa566, head 69da16461ec3
+CPU only: 16 map workers on CPUs 0-15
+point                          base rows/s         head rows/s  speedup  checks
+whole sample                       2,526.8             5,741.5    2.272  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 2.272 (+127.2%, 1 points outside noise)
+
+result:
+  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: rows/s
+  repeats: 3
+  baseline: 2526.8
+  value: 5741.5
+  conditions: 'reference row inkling2-small-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
+    workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base b33183caa566f75af85d7d9d71b53f28ac91bd47, gain 2.2723 (+127.23%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
+    head''s warm-up launch: whole sample 69.5/45.2, 56.4. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 22.2/24.3. The head''s warm-up launch in the clock over its measured median: whole sample 1.15. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.70/0.73 by process tree, -/- by cgroup.'
+  points:
+  - label: whole sample
+    baseline: 2526.8
+    value: 5741.5
+
+muse-glimmer-30b-data-processing-cpu16: base b33183caa566, head 69da16461ec3
+CPU only: 16 map workers on CPUs 0-15
+point                          base rows/s         head rows/s  speedup  checks
+whole sample                       4,173.1             9,396.7    2.252  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 2.252 (+125.2%, 1 points outside noise)
+
+result:
+  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: rows/s
+  repeats: 3
+  baseline: 4173.1
+  value: 9396.7
+  conditions: 'reference row muse-glimmer-30b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16
+    map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base b33183caa566f75af85d7d9d71b53f28ac91bd47, gain 2.2517 (+125.17%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
+    head''s warm-up launch: whole sample 51.7/34.2, 39.6. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 13.3/17.5. The head''s warm-up launch in the clock over its measured median: whole sample 1.00. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.67/0.71 by process tree, -/- by cgroup.'
+  points:
+  - label: whole sample
+    baseline: 4173.1
+    value: 9396.7
+
+qwen3-4b-data-processing-cpu16: base b33183caa566, head 69da16461ec3
+CPU only: 16 map workers on CPUs 0-15
+point                          base rows/s         head rows/s  speedup  checks
+whole sample                       3,775.3             7,557.4    2.002  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 2.002 (+100.2%, 1 points outside noise)
+
+result:
+  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: rows/s
+  repeats: 3
+  baseline: 3775.3
+  value: 7557.4
+  conditions: 'reference row qwen3-4b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers
+    on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved repeats
+    per side, base b33183caa566f75af85d7d9d71b53f28ac91bd47, gain 2.0018 (+100.18%): the geometric mean of the speedups of
+    the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat:
+    inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the head''s
+    warm-up launch: whole sample 48.7/32.1, 33.4. Seconds the head''s median saves in the clock and from launch to exit: whole
+    sample 13.3/16.6. The head''s warm-up launch in the clock over its measured median: whole sample 1.02. CPU seconds in
+    the clock per pinned CPU and second, the median base/head: whole sample 0.72/0.75 by process tree, -/- by cgroup.'
+  points:
+  - label: whole sample
+    baseline: 3775.3
+    value: 7557.4
+
