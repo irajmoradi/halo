@@ -4,10 +4,13 @@ bakes into a sibling and swaps it in, and the Hub path clears it first and uploa
 before the input loads and outlives a failed upload; one output takes one bake at a time. CLI defaults match
 training's, and tokenizer overrides reach ``PreprocessingConfig``."""
 
+import contextlib
+import gc
 import os
 import re
 import sys
 import types
+import weakref
 
 import pytest
 from datasets import Dataset, DatasetDict
@@ -125,6 +128,35 @@ def test_a_failed_bake_keeps_the_old_dataset_and_leaves_no_staging(tmp_path, mon
 
     assert (dest / "data.arrow").read_text() == "old-payload", "a failed run destroyed the previous dataset"
     assert not list(tmp_path.glob(f"*{atomic.PUBLISH_STAGING_SUFFIX}")), "staging directory leaked after the failure"
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_cycle_alive_when_the_bake_starts_is_collectable_after_it(tmp_path, monkeypatch, fails):
+    """The bake freezes the collector over the objects alive when it starts; it thaws them however it ends."""
+
+    class _Node:
+        pass
+
+    node = _Node()
+    node.cycle = node
+    collected = weakref.ref(node)
+
+    def _preprocess(*, output_dir, **kwargs):
+        _fill(output_dir)
+        if fails:
+            raise OSError("disk full")
+        return {
+            "metadata": types.SimpleNamespace(
+                total_train_examples=1, total_test_examples=0, num_shards=1, packed=False
+            )
+        }
+
+    _stub_main(monkeypatch, tmp_path, str(tmp_path / "out"), _preprocess)
+    with pytest.raises(OSError, match="disk full") if fails else contextlib.nullcontext():
+        prepare_dataset.main()
+    del node
+    gc.collect()
+    assert collected() is None
 
 
 def test_a_rerun_reaps_the_map_copies_a_killed_bake_left(tmp_path, monkeypatch):

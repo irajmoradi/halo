@@ -346,75 +346,80 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
     summary. The destination is checked before the input loads; a local output is baked beside it and swapped in."""
     # The import-time objects outlive the bake: frozen, no full collection here or in a forked map worker rescans them.
     gc.freeze()
-    state = PartialState()
-    if state.num_processes > 1:
-        # The publish does not coordinate: every rank would push one artifact to one S3 key, directory or Hub repo.
-        sys.exit(
-            f"prepare_dataset.py is a single-process tool but was launched with {state.num_processes} "
-            "processes. Launch it with plain python, not torchrun/accelerate."
-        )
-
-    # Output-side classification: a bare "org/name" stays local; only an explicit hf:// uploads.
-    output_type, output_bucket, output_key = parse_dataset_destination(args.output)
-
-    if args.allow_cross_document_linear_attention and not config.pack_sequences:
-        raise ValueError("--allow_cross_document_linear_attention needs --pack_sequences: only packed rows cross.")
-    if config.pack_sequences:
-        hf_config = AutoConfig.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
-        reject_unpackable_family(
-            hf_config,
-            allow_cross_document_linear_attention=args.allow_cross_document_linear_attention,
-            flag="--pack_sequences",
-        )
-
-    logger.info("=" * 60)
-    logger.info(f"Dataset Preprocessing ({'VLM' if config.is_vlm else 'Text SFT'})")
-    logger.info("=" * 60)
-    logger.info(f"Input: {args.input}")
-    logger.info(f"Output: {args.output} (type: {output_type})")
-    logger.info(f"Model: {config.model_name_or_path}")
-    logger.info(f"Max length: {config.max_length}")
-    if not config.is_vlm:
-        logger.info(f"Pack sequences: {config.pack_sequences}")
-    logger.info(f"Num shards: {config.num_shards}")
-    logger.info("=" * 60)
-
-    if args.dry_run:
-        logger.info("DRY RUN - no changes will be made")
-        return
-
-    # The parsed key, not args.output: the parser strips a file:// prefix and an S3 key's trailing slashes, so every
-    # spelling of one output takes one lock.
-    if output_type == "local":
-        destination = os.path.abspath(output_key)
-    elif output_type == "s3":
-        destination = f"s3://{output_bucket}/{output_key}"
-    else:
-        destination = args.output
-    scratch = bake_scratch_path(destination)
     try:
-        held = FileLock(f"{scratch}.lock").acquire(timeout=0)
-    except Timeout:
-        sys.exit(
-            f"Another prepare_dataset.py is baking {args.output}: two bakes of one output remove each other's scratch "
-            "and staged output. Wait for it to finish, or bake to another --output."
-        )
-    with held:
-        if output_type == "local":
-            staged = stage_local_output(destination, args.overwrite)
-        else:
-            staged = stage_remote_output(output_type, output_key, scratch, args)
-        load_processor = load_vlm_processor if config.is_vlm else load_tokenizer
-        tokenizer_or_processor, dataset = load_input_beside(args, lambda: load_processor(config))
-        require_declared_columns(dataset, config, args.input)
-        try:
-            bake(dataset, tokenizer_or_processor, config, staged, scratch)
-            if output_type == "local":
-                publish_local_output(staged, destination)
-        except BaseException:
-            shutil.rmtree(staged, ignore_errors=True)
-            raise
-        if output_type != "local":
-            publish_remote_output(staged, output_type, output_key, args)
+        state = PartialState()
+        if state.num_processes > 1:
+            # The publish does not coordinate: every rank would push one artifact to one S3 key, directory or Hub repo.
+            sys.exit(
+                f"prepare_dataset.py is a single-process tool but was launched with {state.num_processes} "
+                "processes. Launch it with plain python, not torchrun/accelerate."
+            )
 
-    logger.info("Done!")
+        # Output-side classification: a bare "org/name" stays local; only an explicit hf:// uploads.
+        output_type, output_bucket, output_key = parse_dataset_destination(args.output)
+
+        if args.allow_cross_document_linear_attention and not config.pack_sequences:
+            raise ValueError("--allow_cross_document_linear_attention needs --pack_sequences: only packed rows cross.")
+        if config.pack_sequences:
+            hf_config = AutoConfig.from_pretrained(
+                config.model_name_or_path, trust_remote_code=config.trust_remote_code
+            )
+            reject_unpackable_family(
+                hf_config,
+                allow_cross_document_linear_attention=args.allow_cross_document_linear_attention,
+                flag="--pack_sequences",
+            )
+
+        logger.info("=" * 60)
+        logger.info(f"Dataset Preprocessing ({'VLM' if config.is_vlm else 'Text SFT'})")
+        logger.info("=" * 60)
+        logger.info(f"Input: {args.input}")
+        logger.info(f"Output: {args.output} (type: {output_type})")
+        logger.info(f"Model: {config.model_name_or_path}")
+        logger.info(f"Max length: {config.max_length}")
+        if not config.is_vlm:
+            logger.info(f"Pack sequences: {config.pack_sequences}")
+        logger.info(f"Num shards: {config.num_shards}")
+        logger.info("=" * 60)
+
+        if args.dry_run:
+            logger.info("DRY RUN - no changes will be made")
+            return
+
+        # The parsed key, not args.output: the parser strips a file:// prefix and an S3 key's trailing slashes, so
+        # every spelling of one output takes one lock.
+        if output_type == "local":
+            destination = os.path.abspath(output_key)
+        elif output_type == "s3":
+            destination = f"s3://{output_bucket}/{output_key}"
+        else:
+            destination = args.output
+        scratch = bake_scratch_path(destination)
+        try:
+            held = FileLock(f"{scratch}.lock").acquire(timeout=0)
+        except Timeout:
+            sys.exit(
+                f"Another prepare_dataset.py is baking {args.output}: two bakes of one output remove each other's "
+                "scratch and staged output. Wait for it to finish, or bake to another --output."
+            )
+        with held:
+            if output_type == "local":
+                staged = stage_local_output(destination, args.overwrite)
+            else:
+                staged = stage_remote_output(output_type, output_key, scratch, args)
+            load_processor = load_vlm_processor if config.is_vlm else load_tokenizer
+            tokenizer_or_processor, dataset = load_input_beside(args, lambda: load_processor(config))
+            require_declared_columns(dataset, config, args.input)
+            try:
+                bake(dataset, tokenizer_or_processor, config, staged, scratch)
+                if output_type == "local":
+                    publish_local_output(staged, destination)
+            except BaseException:
+                shutil.rmtree(staged, ignore_errors=True)
+                raise
+            if output_type != "local":
+                publish_remote_output(staged, output_type, output_key, args)
+
+        logger.info("Done!")
+    finally:
+        gc.unfreeze()
