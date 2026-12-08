@@ -104,6 +104,22 @@ def test_the_records_the_loading_process_logs_are_logged_here_once(monkeypatch, 
     assert capfd.readouterr().err.count("Loading dataset from in") == 1
 
 
+@pytest.mark.parametrize("library", ["datasets", "transformers"])
+def test_a_record_of_a_library_logger_with_its_own_handler_is_written_once(library, monkeypatch, capfd):
+    """``datasets`` and ``transformers`` log through a stderr handler of their own, which ``transformers`` does not
+    propagate past: the loading process writes neither, and the replay here writes each through it once."""
+    (handler,) = logging.getLogger(library).handlers
+    monkeypatch.setattr(handler, "stream", sys.stderr)
+
+    def _logging_load(_args):
+        logging.getLogger(f"{library}.load").warning("a library record")
+        return "dataset"
+
+    monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", _logging_load)
+    prepare_dataset_tool.load_input_beside(types.SimpleNamespace(input="in"), lambda: None)
+    assert capfd.readouterr().err.count("a library record") == 1
+
+
 @pytest.fixture
 def _ignored_sigchld():
     held = signal.signal(signal.SIGCHLD, signal.SIG_IGN)

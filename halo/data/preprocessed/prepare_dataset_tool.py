@@ -160,7 +160,10 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
 
 def _send_input_dataset(args: PrepareDatasetArguments, sender: multiprocess.connection.Connection) -> None:
     records = queue.SimpleQueue()
-    # Picklable copies, sent for the parent to log: an inherited handler would write each one a second time.
+    # Each record goes once to the parent, which logs it through its own handlers: one inherited would write it twice.
+    for named in logging.root.manager.loggerDict.values():
+        if isinstance(named, logging.Logger):
+            named.handlers, named.propagate = [], True
     logging.root.handlers = [logging.handlers.QueueHandler(records)]
     try:
         result = load_input_dataset(args)
