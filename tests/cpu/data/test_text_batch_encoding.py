@@ -1,0 +1,47 @@
+#!/usr/bin/env python
+"""The raw-text batch processor writes each document's ids as the tokenizer's own call on that one document returns
+them, whatever the tokenizer's class overrides on the way to its backend."""
+
+import pytest
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
+
+from halo.data.pipeline.text_rows import build_text_batch_processor
+
+_VOCAB = {"[UNK]": 0, "</s>": 1, "hello": 2, "world": 3, "HELLO": 4, "WORLD": 5, "tab": 6}
+_TEXTS = ["hello world", "world\thello tab", "HELLO world", "tab\ttab", "hello"]
+
+
+def _word_level(cls: type[PreTrainedTokenizerFast] = PreTrainedTokenizerFast, vocab=None) -> PreTrainedTokenizerFast:
+    backend = Tokenizer(models.WordLevel(vocab or _VOCAB, unk_token="[UNK]"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    return cls(tokenizer_object=backend, eos_token="</s>", unk_token="[UNK]")
+
+
+class _StrCall(PreTrainedTokenizerFast):
+    """A remote-code style override that takes one ``str`` only."""
+
+    def __call__(self, text=None, **kwargs):
+        return super().__call__(text.replace("\t", " tab "), **kwargs)
+
+
+class _StrEncodePlus(PreTrainedTokenizerFast):
+    """Changes a ``str`` input only, as CodeLlama's fill-token split does."""
+
+    def _encode_plus(self, text, *args, **kwargs):
+        if isinstance(text, str):
+            text = text.upper()
+        return super()._encode_plus(text, *args, **kwargs)
+
+
+@pytest.mark.parametrize("cls", [_StrCall, _StrEncodePlus])
+def test_rows_are_the_tokenizer_call_on_each_document(cls):
+    tokenizer = _word_level(cls)
+    rows = build_text_batch_processor(tokenizer, max_length=64, truncate=False)({"text": _TEXTS})
+    expected = [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] + [1] for text in _TEXTS]
+    assert rows["input_ids"].to_pylist() == expected
+    assert expected != [_word_level()(text)["input_ids"] + [1] for text in _TEXTS]  # the override changes the ids
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

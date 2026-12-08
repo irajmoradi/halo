@@ -163,7 +163,8 @@ def build_chat_row_processor(
 def _batch_encoder(tokenizer: PreTrainedTokenizer) -> tuple[Callable[[list[str]], list], Callable[[Any], list[int]]]:
     """Encodes a batch of texts without special tokens or truncation, and reads one result's ids. A stock fast tokenizer
     whose backend neither truncates, pads nor changes its special-token split runs that call as the backend's
-    ``encode_batch``, whose Encodings hold their ids in Rust until a row reads them."""
+    ``encode_batch``, whose Encodings hold their ids in Rust until a row reads them. Any other tokenizer is called once
+    per text, as an override of its call may take only a ``str``."""
     backend = getattr(tokenizer, "backend_tokenizer", None)
     # ``type``, not ``isinstance``: a proxy that reports the wrapped class encodes through its own ``__call__``.
     if (
@@ -174,7 +175,9 @@ def _batch_encoder(tokenizer: PreTrainedTokenizer) -> tuple[Callable[[list[str]]
         and backend.encode_special_tokens == tokenizer.split_special_tokens
     ):
         return functools.partial(backend.encode_batch, add_special_tokens=False), operator.attrgetter("ids")
-    return lambda texts: tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"], list
+    return lambda texts: [
+        tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts
+    ], list
 
 
 def build_text_batch_processor(
