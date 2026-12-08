@@ -154,10 +154,8 @@ def _row_processor(
     tokenizer: PreTrainedTokenizer,
     eos_token_ids: frozenset[int] | None,
     read_tokens: int | None,
-    source_columns: list[str],
 ) -> Callable:
-    """A packed raw-text artifact leaves the overflow to the strategy; a source column named like an output one types
-    it, as in a row map, so raw-text rows are then Python lists."""
+    """A packed raw-text artifact leaves the overflow to the strategy."""
     if config.mode == "text":
         return build_text_batch_processor(
             tokenizer=tokenizer,
@@ -166,7 +164,6 @@ def _row_processor(
             append_eos=config.append_eos,
             truncate=not config.pack_sequences,
             read_tokens=read_tokens,
-            as_python_lists=not {"input_ids", "attention_mask"}.isdisjoint(source_columns),
         )
     return build_chat_row_processor(
         tokenizer=tokenizer,
@@ -239,7 +236,7 @@ def tokenize_dataset(
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
     tokenized = coordinated_map(
         dataset,
-        _row_processor(config, tokenizer, eos_token_ids, read_tokens, dataset.column_names),
+        _row_processor(config, tokenizer, eos_token_ids, read_tokens),
         desc=f"tokenizing {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
         # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.

@@ -210,13 +210,12 @@ def build_text_batch_processor(
     append_eos: bool = True,
     truncate: bool = True,
     read_tokens: int | None = None,
-    as_python_lists: bool = False,
 ) -> Callable[[dict[str, list]], pa.Table | dict[str, list]]:
     """Batched map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the
     typed rejection row for empty text. ``truncate=False`` leaves the overflow to the packing strategy; ``read_tokens``,
     for a consumer that reads only each row's first tokens, lets a longer document stop at a line start past them.
     Returns an Arrow table of int32 ids and int8 masks that replaces the batch, or Python lists ``datasets`` types as a
-    row map's under ``as_python_lists`` or for a batch holding an id past int32."""
+    row map's for a batch holding an id past int32 or a source column named like an output one, which types it."""
     eos_id = tokenizer.eos_token_id
     add_eos = append_eos and eos_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
@@ -263,6 +262,6 @@ def build_text_batch_processor(
             table = build_table(len(texts), pieces_by_row, "i", cap, eos)
         except OverflowError:  # An id past int32: int64 ids, as Python lists ``datasets`` types per batch.
             return build_table(len(texts), pieces_by_row, "q", cap, eos).to_pydict()
-        return table.to_pydict() if as_python_lists else table
+        return table.to_pydict() if not {"input_ids", "attention_mask"}.isdisjoint(batch) else table
 
     return process_batch
