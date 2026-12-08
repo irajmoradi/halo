@@ -97,11 +97,14 @@ Nothing.
 - Dealing is opt-in and used by `tokenize_dataset` only. A `DatasetDict`, a Json-typed input, a split of 1,024 rows or
   fewer and a single-process map are mapped undealt. The read-back index holds 8 bytes per row in memory.
 - In-process packing covers `bfd` and `bfd_split`; `wrapped` packing keeps its worker pool.
-- Line-prefix encoding needs a byte-level BPE or a SentencePiece-style BPE that passes the gate; other tokenizers
-  encode whole documents as before.
+- Line-prefix encoding needs a byte-level BPE or a SentencePiece-style BPE that passes the gate, on a tokenizer that
+  overrides nothing on the fast call's path; other tokenizers, gigatoken's among them, encode whole documents as before.
 - Under the spawn start method, workers still receive the pickled callable, once per map.
 - The fork tree and the overlapped input load run only under the fork start method with SIGCHLD at its default
   action, the tree only for a dealt map with no shard set of that map cached; otherwise the bake runs as before.
+- A worker of the fork tree that exits, is killed or raises `SystemExit` or `KeyboardInterrupt` surfaces as that
+  exception or as a `RuntimeError` naming the exit code or signal, where the base's pool raised its own "abruptly
+  died" `RuntimeError`. Exceptions a worker raises come back with the same type and message.
 - The overlapped load runs `load_input_dataset` in the loading process: a mock patched over it records its calls
   there, not in the tool, and a warning it raises is not issued again. Its log records are.
 - The direct `encode_batch` call covers a stock fast tokenizer whose backend neither truncates, pads nor splits
