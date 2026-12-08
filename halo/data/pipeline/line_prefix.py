@@ -1,6 +1,7 @@
 """Encoding a document's leading lines only, as far as a consumer that keeps its first tokens reads."""
 
 import json
+import re
 from collections.abc import Callable, Sized
 
 from tokenizers import Tokenizer
@@ -22,10 +23,14 @@ _LINE_OPENERS = (
     *"!\"#$%&'()*+,-.:;<=>?@[\\]^_`{|}~",
     *("A", "a", "\u01c5", "\u02b0", "\u4e2d", "\u00e9", "\u0301", "1", "\u00b2", "\u216b", "\U0001f642"),
 )
+# Regex syntax that reads text before where a match starts (lookbehind, \A, \G, \K): a piece cut at a line start has
+# none, where the whole text has the line end.
+_READS_BEHIND = re.compile(r"\(\?<[=!]|\\[AGK]")
 
 
 def _is_line_split_pre_tokenizer(state: dict) -> bool:
-    """A regex split then byte mapping, or byte mapping with its own regex, neither adding a prefix space."""
+    """A regex split then byte mapping, or byte mapping with its own regex, neither adding a prefix space, the regex
+    reading nothing before a match."""
     if state["type"] == "ByteLevel":
         return state["use_regex"] and not state["add_prefix_space"]
     if state["type"] != "Sequence" or len(state["pretokenizers"]) != 2:
@@ -34,6 +39,7 @@ def _is_line_split_pre_tokenizer(state: dict) -> bool:
     return (
         split["type"] == "Split"
         and "Regex" in split["pattern"]
+        and not _READS_BEHIND.search(split["pattern"]["Regex"])
         and split["behavior"] == "Isolated"
         and not split["invert"]
         and byte_level["type"] == "ByteLevel"

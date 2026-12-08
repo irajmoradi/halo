@@ -99,6 +99,8 @@ def test_gate_accepts_gpt_style_splits_and_sentencepiece_bpe():
     [
         pytest.param(lambda: _byte_level_tokenizer(_LOOKAHEAD_FIRST), id="lookahead-before-newlines"),
         pytest.param(lambda: _byte_level_tokenizer(_DASH_CARRIED), id="dash-carried-past-line-end"),
+        pytest.param(lambda: _byte_level_tokenizer(r"(?<=\n)\S|\S+|\s+"), id="lookbehind-across-newline"),
+        pytest.param(lambda: _byte_level_tokenizer(r"\A\S{1,2}|\S+|\s+"), id="anchored-at-text-start"),
         pytest.param(lambda: _byte_level_tokenizer(normalizer=normalizers.NFC()), id="normalizer"),
         pytest.param(lambda: _byte_level_tokenizer(added=[AddedToken("<x>", lstrip=True)]), id="lstrip-added-token"),
         pytest.param(lambda: _byte_level_tokenizer(added=["a\nb"]), id="added-token-with-newline"),
