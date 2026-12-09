@@ -14,7 +14,7 @@ from tokenizers.trainers import BpeTrainer
 from transformers import AddedToken, PreTrainedTokenizerFast
 
 from halo.data.pipeline import barrier_pieces
-from halo.data.pipeline.barrier_pieces import BarrierTable, encode_barrier_pieces, resolve_barrier_table
+from halo.data.pipeline.barrier_pieces import BarrierTable, resolve_barrier_table
 from halo.data.pipeline.text_rows import build_text_batch_processor
 
 _WORDS = ("data", "Halo", "packing", "tokens", "über", "naïve", "中文", "x2", "3.14", "don't", "été", "<b>", "</a>")
@@ -57,8 +57,17 @@ def _space_mark_tokenizer(state_change=lambda state: None, normalizer=None) -> P
         vocab.setdefault(token, len(vocab))
     state_change(state)
     fast = PreTrainedTokenizerFast(tokenizer_object=Tokenizer.from_str(json.dumps(state)), eos_token="</s>")
-    fast.add_special_tokens({"additional_special_tokens": [*_SPECIALS[:2], "[a b\n]"]})
+    fast.add_special_tokens({"additional_special_tokens": [*_SPECIALS[:2], "[ab]"]})
     return fast
+
+
+def encode_barrier_pieces(backend: Tokenizer, table: BarrierTable, memo: dict, texts: list[str]) -> list:
+    """The module's encode, whole texts as int32 arrays from the backend itself."""
+
+    def encode_whole(whole: list[str]) -> list[np.ndarray]:
+        return [np.array(encoding.ids, np.int32) for encoding in backend.encode_batch(whole, add_special_tokens=False)]
+
+    return barrier_pieces.encode_barrier_pieces(backend, table, memo, encode_whole, texts)
 
 
 def _backend_ids(tokenizer: PreTrainedTokenizerFast, texts: list[str]) -> list[list[int]]:
@@ -103,7 +112,7 @@ def test_a_full_memo_starts_over(monkeypatch):
 
 def test_texts_holding_added_token_text_encode_whole(caplog):
     tokenizer = _space_mark_tokenizer()
-    texts = ["a <|turn>b", "plain text", "x\x01y", "</s>", "[a b\n] x", "[a b] x"]
+    texts = ["a <|turn>b", "plain text", "x\x01y", "</s>", "[ab] x", "[a b] x"]
     with caplog.at_level(logging.INFO, logger="halo.data.pipeline.barrier_pieces"):
         encoded = encode_barrier_pieces(tokenizer.backend_tokenizer, resolve_barrier_table(tokenizer), {}, texts)
     assert [ids.tolist() for ids in encoded] == _backend_ids(tokenizer, texts)
@@ -119,6 +128,12 @@ def _byte_level_tokenizer() -> PreTrainedTokenizerFast:
         _DOCUMENTS, BpeTrainer(vocab_size=400, initial_alphabet=pre_tokenizers.ByteLevel.alphabet())
     )
     return PreTrainedTokenizerFast(tokenizer_object=tokenizer)
+
+
+def _whitespace_added_token() -> PreTrainedTokenizerFast:
+    tokenizer = _space_mark_tokenizer()
+    tokenizer.add_special_tokens({"additional_special_tokens": ["\n\n"]})
+    return tokenizer
 
 
 def _model_change(**changes):
@@ -162,6 +177,7 @@ def test_gate_accepts_the_space_mark_bpe():
             id="prepending-normalizer",
         ),
         pytest.param(_normalized_added_token, id="normalized-added-token"),
+        pytest.param(_whitespace_added_token, id="whitespace-added-token"),
     ],
 )
 def test_gate_refuses_tokenizers_that_could_merge_across_a_cut(tokenizer):

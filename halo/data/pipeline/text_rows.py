@@ -205,7 +205,9 @@ def _batch_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], list
     ):
         table = resolve_barrier_table(tokenizer)
         if table is not None:
-            return functools.partial(encode_barrier_pieces, backend, table, {})
+            return functools.partial(
+                encode_barrier_pieces, backend, table, {}, functools.partial(_encode_in_runs, backend)
+            )
         logger.info("The tokenizer encodes whole texts: resolve_barrier_table refuses it.")
         return functools.partial(_encode_in_runs, backend)
     return lambda texts: [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]

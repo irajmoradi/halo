@@ -4,6 +4,7 @@ piece encoded once per worker: no token spans a cut, so the pieces' ids concaten
 import json
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -18,7 +19,7 @@ logger = logging.getLogger(__name__)
 _SPACE_MARK = "▁"
 _BYTE_TOKENS = frozenset(f"<0x{byte:02X}>" for byte in range(256))
 # Distinct pieces a worker remembers before it starts over, bounding the memo on a large corpus.
-_MEMO_PIECES = 1 << 21
+_MEMO_PIECES = 1 << 20
 # Characters of new pieces per backend call; longer runs encoded slower.
 _RUN_CHARS = 1 << 16
 
@@ -43,7 +44,11 @@ def _is_space_mark_bpe(tokenizer: PreTrainedTokenizer, backend: Tokenizer) -> bo
         return False
     if model.continuing_subword_prefix or model.end_of_word_suffix:
         return False
-    if any(token.normalized for token in tokenizer.added_tokens_decoder.values()):
+    # An added token holding whitespace would send most texts whole, where cutting only costs time.
+    if any(
+        token.normalized or any(char.isspace() or char == _SPACE_MARK for char in token.content)
+        for token in tokenizer.added_tokens_decoder.values()
+    ):
         return False
     try:
         normalizer, pre_tokenizer = (
@@ -161,10 +166,16 @@ def _encode_pieces(backend: Tokenizer, table: BarrierTable, memo: dict[str, byte
     return np.split(ids, bounds[1:-1])
 
 
-def encode_barrier_pieces(backend: Tokenizer, table: BarrierTable, memo: dict[str, bytes], texts: list[str]) -> list:
-    """Each text's int32 ids as ``backend.encode_batch`` without special tokens gives them: a text :attr:`whole
-    <BarrierTable.whole>` matches encodes whole, any other from its pieces through ``memo``. Requires ``table``
-    resolved for the backend's tokenizer (:func:`resolve_barrier_table`)."""
+def encode_barrier_pieces(
+    backend: Tokenizer,
+    table: BarrierTable,
+    memo: dict[str, bytes],
+    encode_whole: Callable[[list[str]], list],
+    texts: list[str],
+) -> list:
+    """Each text's ids as ``backend.encode_batch`` without special tokens gives them: a text :attr:`whole
+    <BarrierTable.whole>` matches through ``encode_whole``, any other as int32 from its pieces through ``memo``.
+    Requires ``table`` resolved for the backend's tokenizer (:func:`resolve_barrier_table`)."""
     column = pa.array(texts, pa.large_string())
     whole = np.flatnonzero(pc.match_substring_regex(column, table.whole).to_numpy(zero_copy_only=False))
     if not whole.size:
@@ -173,7 +184,5 @@ def encode_barrier_pieces(backend: Tokenizer, table: BarrierTable, memo: dict[st
     cut = np.setdiff1d(np.arange(len(texts)), whole)
     cut_column = pa.array([texts[i] for i in cut], pa.large_string())
     ids = dict(zip(cut.tolist(), _encode_pieces(backend, table, memo, cut_column), strict=True))
-    whole_texts = [texts[i] for i in whole]
-    for i, encoding in zip(whole.tolist(), backend.encode_batch(whole_texts, add_special_tokens=False), strict=True):
-        ids[i] = np.array(encoding.ids, np.int32)
+    ids.update(zip(whole.tolist(), encode_whole([texts[i] for i in whole]), strict=True))
     return [ids[i] for i in range(len(texts))]
