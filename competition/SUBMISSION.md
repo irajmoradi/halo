@@ -15,7 +15,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Eleven changes in `halo/data/pipeline/` and the prepare tool speed up the packed raw-text bake of `prepare_dataset.py`. The baked rows stay
+Twelve changes in `halo/data/pipeline/` and the prepare tool speed up the packed raw-text bake of `prepare_dataset.py`. The baked rows stay
 bit-identical, both `input_ids` and `seq_lengths`.
 
 1. Raw text is encoded a batch per tokenizer call (`build_text_batch_processor`). Before, each document had its own
@@ -60,21 +60,33 @@ bit-identical, both `input_ids` and `seq_lengths`.
 11. Under the same conditions the prepare tool loads the input dataset in a forked process while it loads the
     tokenizer. The process sends the prepared dataset back as the paths of its cache files, with its log records for
     the tool to log; a failed load prints its traceback there and raises in the tool.
+12. A tokenizer of Gemma 4's form encodes each document as pieces (`halo/data/pipeline/barrier_pieces.py`). The form
+    is a byte-fallback BPE whose normalizer only writes the space mark for each space, with no split. Cuts fall
+    between two characters that no vocabulary token holds side by side. Every merge's result is a vocabulary token,
+    so no merge crosses a cut, and the pieces' ids concatenate to the whole document's. Each worker encodes each
+    distinct piece once with the tokenizer's own backend and builds every document's ids from that memo with one
+    numpy gather. On the sample, 94.6 million pieces hold 1.19 million distinct ones. A text holding an added token's
+    text encodes whole. The gate refuses dropout, `ignore_merges`, byte tokens that merge, added tokens that hold
+    whitespace or are normalized, and any other normalizer or pre-tokenizer.
 
 ## Result
 
-Rows per second over the row's pinned 100,000-document FineWeb-Edu sample, 16 map workers on 16 pinned CPUs: 3,391.1
-at `base_commit` and 8,494.7 with the change, 2.505x, on Gemma 4 26B A4B. Both sides ran in one Modal CPU container, 3
+Rows per second over the row's pinned 100,000-document FineWeb-Edu sample, 16 map workers on 16 pinned CPUs: 2,516.7
+at `base_commit` and 15,276.5 with the change, 6.070x, on Gemma 4 26B A4B. Both sides ran in one Modal CPU container, 3
 interleaved repeats each after a warm-up launch, and every check passed (inputs, batch_digests, cold_launches,
 whole_launch). The row has no seed. The result is the median of five runs of the submitted code in five fresh
-containers (2.433x, 2.459x, 2.505x, 2.525x, 2.670x), not the best of them.
+containers (5.848x, 6.008x, 6.070x, 6.099x, 6.326x), not the best of them.
 
-- whole sample: 3,391.1 at the base, 8,494.7 with the change, in rows/s
+- whole sample: 2,516.7 at the base, 15,276.5 with the change, in rows/s
+
+Change 12 alone, against the code before it (the previous entry, 2.505x over five containers) in the same container,
+ran 1.987x and 2.248x, and its first version ran 2.128x, 2.346x, 2.355x and 2.299x.
 
 Gemma 4's tokenizer takes the SentencePiece-style route of the line-prefix gate (change 7), which alone ran 1.107x,
 1.113x and 1.002x against the previous final in the same container. The change is in shared code, and this is its only
-entry, in the track where it gained most. On the other models' data-processing rows the same code ran, each the median
-of five containers: Nemotron 3.5 Lightning 2.327x, Inkling 2 Small 2.272x, gpt-oss-20b 2.253x, Muse Glimmer 30B
+entry, in the track where it gained most. Change 12's gate refuses the other models' tokenizers, which keep changes 1
+to 11 (Mistral Small 4 ran 1.000x against the code before change 12). On their data-processing rows changes 1 to 11
+ran, each the median of five containers: Nemotron 3.5 Lightning 2.327x, Inkling 2 Small 2.272x, gpt-oss-20b 2.253x, Muse Glimmer 30B
 2.252x, Mistral Small 4 2.160x (1.751x on its tokenization row) and Qwen3 4B 2.002x. Their runs are under
 `competition/artifacts/final-median` and `competition/artifacts/other-models`.
 
@@ -85,7 +97,7 @@ python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-data-proce
 ```
 
 No GPU. Measured on Modal CPU containers (24 vCPU, 32 GB) in the competition image, with 16 CPUs pinned by the kit.
-The median launch took 29.4 s with the change and 50.6 s at `base_commit`. The full comparison is
+The median launch took 34.6 s with the change and 66.6 s at `base_commit`. The full comparison is
 `compare.py run gemma4-26b-a4b-data-processing-cpu16 --base <base_commit>`.
 
 ## What it builds on
@@ -113,8 +125,11 @@ Nothing.
   special tokens differently; gigatoken and custom tokenizers are called once per document, as at the base.
 - `bfd_split` at `max_length` 1 peaks higher in memory than the base (2.1 GB against 1.5 GB on 10,000 rows), though
   bounded per batch.
+- Barrier pieces need a tokenizer of Gemma 4's form that passes the gate. Gemma 3, whose added tokens hold newlines and
+  runs of the space mark, is refused and encodes as before. A worker remembers at most 2^20 distinct pieces (about
+  128 MB) and then starts its memo over.
 - Measured on Modal CPU containers only, not on the judges' node. A profile of the base put about 85% of a map
-  worker's time in the Rust encode itself, which none of these changes speeds up.
+  worker's time in the Rust encode itself. Change 12 gives it less text to encode; changes 1 to 11 leave it as it is.
 
 ## Acknowledgment
 
